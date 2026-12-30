@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>La Stoppa — Gioco di Carte</title>
+  <meta name="description" content="La Stoppa: gioco di carte italiano a turni multiplayer (PWA + Firebase Firestore)" />
+
+  <!-- PWA & iOS Meta Tags -->
+  <meta name="theme-color" content="#0b2e1f" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="La Stoppa" />
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="apple-touch-icon" href="./icon-192.png" />
+  <link rel="icon" type="image/png" href="./icon-192.png" />
+
+  <!-- Dipendenze via CDN (zero-build) -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/lucide@latest"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore-compat.js"></script>
+
+  <script>
+    if (window.tailwind) {
+      tailwind.config = {
+        theme: {
+          extend: {
+            colors: {
+              felt: {
+                950: '#061a12',
+                900: '#0b2e1f',
+                800: '#10402b',
+                700: '#155438'
+              },
+              gold: {
+                300: '#f9e080',
+                400: '#eab308',
+                500: '#d4af37',
+                600: '#a67c1f'
+              }
+            }
+          }
+        }
+      };
+    }
+  </script>
+
+  <style>
+    :root {
+      --safe-top: env(safe-area-inset-top, 0px);
+      --safe-bottom: env(safe-area-inset-bottom, 0px);
+      --safe-left: env(safe-area-inset-left, 0px);
+      --safe-right: env(safe-area-inset-right, 0px);
+    }
+
+    html, body {
+      height: 100%;
+      margin: 0;
+      padding: 0;
+      background-color: #061a12;
+      color: #f8fafc;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      overscroll-behavior: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    .felt-bg {
+      background:
+        radial-gradient(ellipse 85% 65% at 50% 35%, #16593b 0%, #0d3a27 48%, #071e15 100%);
+      position: relative;
+    }
+
+    .felt-bg::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      opacity: 0.08;
+      background-image:
+        repeating-linear-gradient(45deg, rgba(255,255,255,0.22) 0, rgba(255,255,255,0.22) 1px, transparent 1px, transparent 10px),
+        repeating-linear-gradient(-45deg, rgba(0,0,0,0.45) 0, rgba(0,0,0,0.45) 1px, transparent 1px, transparent 10px);
+      z-index: 0;
+    }
+
+    .safe-app {
+      position: relative;
+      z-index: 1;
+      min-height: 100dvh;
+      padding-top: var(--safe-top);
+      padding-bottom: var(--safe-bottom);
+      padding-left: var(--safe-left);
+      padding-right: var(--safe-right);
+    }
+
+    .gold-card {
+      background: linear-gradient(160deg, rgba(16, 64, 43, 0.86) 0%, rgba(7, 29, 20, 0.92) 100%);
+      border: 1px solid rgba(212, 175, 55, 0.35);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(249, 224, 128, 0.14);
+    }
+
+    .gold-btn {
+      background: linear-gradient(180deg, #f3d46d 0%, #d4af37 60%, #b58d21 100%);
+      color: #0b2419;
+      box-shadow: 0 6px 18px rgba(212, 175, 55, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.55);
+    }
+
+    .gold-btn:active {
+      transform: scale(0.98);
+    }
+
+    .gold-btn:disabled {
+      opacity: 0.45;
+      filter: grayscale(40%);
+      box-shadow: none;
+    }
+
+    .hand-scroll {
+      overflow-x: auto;
+      overflow-y: visible;
+      -webkit-overflow-scrolling: touch;
+      scrollbar-width: none;
+    }
+
+    .hand-scroll::-webkit-scrollbar {
+      display: none;
+    }
+
+    @keyframes pulse-gold {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(251, 191, 36, 0.55); }
+      50% { box-shadow: 0 0 0 5px rgba(251, 191, 36, 0.12); }
+    }
+
+    .turn-ring {
+      animation: pulse-gold 1.8s ease-in-out infinite;
+      border-color: #fcd34d !important;
+    }
+
+    @keyframes toast-in {
+      from { opacity: 0; transform: translate(-50%, 16px); }
+      to { opacity: 1; transform: translate(-50%, 0); }
+    }
+
+    .toast-anim {
+      animation: toast-in 0.2s ease-out;
+    }
+
+    /* Switch toggle compatto */
+    .switch-track {
+      width: 42px;
+      height: 24px;
+      border-radius: 9999px;
+      background: rgba(15, 23, 42, 0.65);
+      border: 1px solid rgba(212, 175, 55, 0.3);
+      position: relative;
+      transition: background 0.18s ease;
+    }
+    .switch-track.on {
+      background: #d4af37;
+      border-color: #f9e080;
+    }
+    .switch-thumb {
+      width: 18px;
+      height: 18px;
+      border-radius: 9999px;
+      background: #f8fafc;
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      transition: transform 0.18s ease;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.4);
+    }
+    .switch-track.on .switch-thumb {
+      transform: translateX(18px);
+      background: #0b2419;
+    }
+
+    input[type="number"]::-webkit-inner-spin-button,
+    input[type="number"]::-webkit-outer-spin-button {
+      opacity: 0.7;
+    }
+  </style>
+</head>
+<body class="felt-bg antialiased selection:bg-amber-400/30 selection:text-amber-100">
+  <div id="app" class="safe-app flex flex-col"></div>
+  <div id="modal-root"></div>
+  <div id="toast-root" class="pointer-events-none fixed bottom-6 left-1/2 z-50 -translate-x-1/2"></div>
+
+  <!-- Moduli app (path relativi per deploy statico su qualsiasi sottocartella) -->
+  <script src="./cards-svg.js"></script>
+  <script src="./game.js"></script>
+  <script src="./firebase-sync.js"></script>
+  <script src="./app.js"></script>
+
+  <script>
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', function () {
+        navigator.serviceWorker.register('./sw.js').catch(function (err) {
+          console.warn('[PWA] Registrazione Service Worker non riuscita:', err);
+        });
+      });
+    }
+  </script>
+</body>
+</html>

@@ -1,0 +1,556 @@
+/* ============================================================================
+   La Stoppa — Sincronizzazione Serverless Firebase Firestore & Gestione Stanze
+   - Zero backend custom, nessun login/password
+   - Codici stanza STOP-XXXX (senza 0, O, 1, I)
+   - Riconnessione automatica via localStorage
+   - Link diretto ?room=STOP-XXXX + navigator.share con doppio fallback
+   - Listener onSnapshot con anti-echo + transazioni atomiche runTransaction
+   ============================================================================ */
+(function (global) {
+  'use strict';
+
+  /* --------------------------------------------------------------------------
+     CONFIGURAZIONE FIREBASE — Sostituisci i placeholder con i valori reali
+     della tua Firebase Console (vedi guida in FIREBASE_SETUP.md)
+     -------------------------------------------------------------------------- */
+  const firebaseConfig = {
+    apiKey: 'AIzaSyDQLHn0xoJ8kEH6DsF1q9kzgYqE75-oicw',
+    authDomain: 'giocostoppagiulio.firebaseapp.com',
+    projectId: 'giocostoppagiulio',
+    storageBucket: 'giocostoppagiulio.firebasestorage.app',
+    messagingSenderId: '160492296078',
+    appId: '1:160492296078:web:790dd411eada005d5d76df'
+  };
+
+  const ROOM_PREFIX = 'STOP-';
+  const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // esclusi 0, O, 1, I
+  const ROOM_CODE_REGEX = /^STOP-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}$/;
+
+  const LS_PLAYER_ID = 'stoppa_player_id';
+  const LS_NICKNAME = 'stoppa_nickname';
+  const LS_ROOM_CODE = 'stoppa_room_code';
+
+  let appInstance = null;
+  let db = null;
+  let activeUnsubscribe = null;
+  let isApplyingRemoteUpdate = false;
+  let lastAppliedVersion = 0;
+  let connectionStatus = 'offline';
+  let connectionListeners = [];
+  let localMode = false;
+  let localRoomState = null;
+  let localOnUpdate = null;
+
+  function isFirebaseConfigured() {
+    return (
+      firebaseConfig &&
+      typeof firebaseConfig.apiKey === 'string' &&
+      firebaseConfig.apiKey.length > 0 &&
+      !firebaseConfig.apiKey.startsWith('YOUR_') &&
+      typeof firebaseConfig.projectId === 'string' &&
+      firebaseConfig.projectId.length > 0 &&
+      !firebaseConfig.projectId.startsWith('YOUR_')
+    );
+  }
+
+  function ensureDb() {
+    if (!isFirebaseConfigured()) {
+      throw new Error('Firebase non configurato. Inserisci firebaseConfig in firebase-sync.js (vedi FIREBASE_SETUP.md).');
+    }
+    if (!global.firebase) {
+      throw new Error('SDK Firebase non caricato. Controlla la connessione Internet.');
+    }
+    if (!appInstance) {
+      if (global.firebase.apps && global.firebase.apps.length > 0) {
+        appInstance = global.firebase.apps[0];
+      } else {
+        appInstance = global.firebase.initializeApp(firebaseConfig);
+      }
+      db = global.firebase.firestore();
+    }
+    return db;
+  }
+
+  function setConnectionStatus(status) {
+    if (connectionStatus === status) return;
+    connectionStatus = status;
+    for (const cb of connectionListeners) {
+      try { cb(status); } catch (e) {}
+    }
+  }
+
+  function onConnectionStatusChange(cb) {
+    connectionListeners.push(cb);
+    cb(connectionStatus);
+    return () => {
+      connectionListeners = connectionListeners.filter((fn) => fn !== cb);
+    };
+  }
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('online', () => {
+      if (isFirebaseConfigured()) setConnectionStatus('syncing');
+    });
+    window.addEventListener('offline', () => setConnectionStatus('offline'));
+  }
+
+  /* ---- Identità locale persistente ---- */
+  function getOrCreatePlayerId() {
+    try {
+      let id = localStorage.getItem(LS_PLAYER_ID);
+      if (!id || !id.startsWith('plr_')) {
+        id = 'plr_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+        localStorage.setItem(LS_PLAYER_ID, id);
+      }
+      return id;
+    } catch (e) {
+      return 'plr_' + Math.random().toString(36).slice(2, 10);
+    }
+  }
+
+  function getSavedNickname() {
+    try { return localStorage.getItem(LS_NICKNAME) || ''; } catch (e) { return ''; }
+  }
+
+  function saveNickname(name) {
+    const clean = String(name || '').trim().slice(0, 20);
+    try { localStorage.setItem(LS_NICKNAME, clean); } catch (e) {}
+    return clean;
+  }
+
+  function getSavedRoomCode() {
+    try {
+      const raw = localStorage.getItem(LS_ROOM_CODE) || '';
+      const clean = sanitizeRoomCode(raw);
+      return isValidRoomCode(clean) ? clean : '';
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function saveRoomCode(code) {
+    try {
+      if (!code) localStorage.removeItem(LS_ROOM_CODE);
+      else localStorage.setItem(LS_ROOM_CODE, sanitizeRoomCode(code));
+    } catch (e) {}
+  }
+
+  /* ---- Codici stanza e Link diretto ---- */
+  function generateRoomCode() {
+    let suffix = '';
+    for (let i = 0; i < 4; i++) {
+      const idx = Math.floor(Math.random() * CODE_ALPHABET.length);
+      suffix += CODE_ALPHABET[idx];
+    }
+    return ROOM_PREFIX + suffix;
+  }
+
+  function sanitizeRoomCode(raw) {
+    if (!raw) return '';
+    let clean = String(raw).toUpperCase().replace(/[^A-Z0-9-]/g, '');
+    if (clean.startsWith('STOP') && !clean.startsWith('STOP-')) {
+      clean = 'STOP-' + clean.slice(4);
+    }
+    if (!clean.startsWith('STOP-') && clean.length === 4) {
+      clean = 'STOP-' + clean;
+    }
+    return clean.slice(0, 9);
+  }
+
+  function isValidRoomCode(code) {
+    return ROOM_CODE_REGEX.test(String(code || ''));
+  }
+
+  function getRoomCodeFromUrl() {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const raw = params.get('room');
+      if (!raw) return '';
+      const clean = sanitizeRoomCode(raw);
+      return isValidRoomCode(clean) ? clean : '';
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function updateUrlRoomParam(code) {
+    try {
+      const url = new URL(window.location.href);
+      if (code && isValidRoomCode(code)) url.searchParams.set('room', code);
+      else url.searchParams.delete('room');
+      window.history.replaceState({}, '', url.toString());
+    } catch (e) {}
+  }
+
+  function buildShareUrl(roomCode) {
+    const code = sanitizeRoomCode(roomCode);
+    return window.location.origin + window.location.pathname + '?room=' + encodeURIComponent(code);
+  }
+
+  function fallbackCopyText(text) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand('copy');
+    } catch (e) {
+      ok = false;
+    }
+    document.body.removeChild(ta);
+    return ok;
+  }
+
+  async function shareRoomLink(roomCode) {
+    const code = sanitizeRoomCode(roomCode);
+    const url = buildShareUrl(code);
+    const text = `Unisciti alla mia partita a La Stoppa! Codice stanza: ${code}`;
+
+    if (navigator.share) {
+      try {
+        await navigator.share({ title: 'La Stoppa', text: text, url: url });
+        return { ok: true, method: 'share', url };
+      } catch (err) {
+        if (err && err.name === 'AbortError') {
+          return { ok: false, method: 'cancelled', url };
+        }
+      }
+    }
+
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try {
+        await navigator.clipboard.writeText(url);
+        return { ok: true, method: 'clipboard', url };
+      } catch (e) {}
+    }
+
+    const copied = fallbackCopyText(url);
+    return { ok: copied, method: copied ? 'fallback' : 'error', url };
+  }
+
+  /* ---- Operazioni Firestore (stanze) ---- */
+  function getRoomRef(roomCode) {
+    const firestore = ensureDb();
+    return firestore.collection('rooms').doc(roomCode);
+  }
+
+  async function createRoom(nickname) {
+    const cleanName = saveNickname(nickname);
+    if (!cleanName) throw new Error('Inserisci un nickname.');
+    const playerId = getOrCreatePlayerId();
+    const firestore = ensureDb();
+
+    setConnectionStatus('syncing');
+
+    let roomCode = '';
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const candidate = generateRoomCode();
+      const ref = firestore.collection('rooms').doc(candidate);
+      const snap = await ref.get();
+      if (!snap.exists) {
+        roomCode = candidate;
+        break;
+      }
+    }
+    if (!roomCode) {
+      setConnectionStatus('online');
+      throw new Error('Impossibile generare un codice stanza unico. Riprova.');
+    }
+
+    const state = global.StoppaGame.createRoomState(roomCode, {
+      id: playerId,
+      name: cleanName
+    });
+    const payload = Object.assign({}, state, {
+      updatedAt: global.firebase.firestore.FieldValue.serverTimestamp(),
+      updatedAtMs: Date.now(),
+      updatedBy: playerId
+    });
+
+    await firestore.collection('rooms').doc(roomCode).set(payload);
+    saveRoomCode(roomCode);
+    updateUrlRoomParam(roomCode);
+    setConnectionStatus('online');
+    return { roomCode, state };
+  }
+
+  async function joinRoom(rawCode, nickname) {
+    const roomCode = sanitizeRoomCode(rawCode);
+    if (!isValidRoomCode(roomCode)) {
+      throw new Error('Codice stanza non valido (formato es. STOP-4K9P).');
+    }
+    const cleanName = saveNickname(nickname) || 'Giocatore';
+    const playerId = getOrCreatePlayerId();
+    const firestore = ensureDb();
+    const ref = firestore.collection('rooms').doc(roomCode);
+
+    setConnectionStatus('syncing');
+
+    let joinedState = null;
+    await firestore.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) {
+        throw new Error(`Stanza ${roomCode} non trovata.`);
+      }
+      const data = snap.data();
+      const existing = (data.players || []).find((p) => p.id === playerId);
+
+      if (existing) {
+        // Riconnessione automatica alla propria mano/posto
+        if (data.status === 'lobby' && existing.name !== cleanName) {
+          existing.name = cleanName;
+          data.version = (data.version || 1) + 1;
+          data.updatedAt = global.firebase.firestore.FieldValue.serverTimestamp();
+          data.updatedAtMs = Date.now();
+          data.updatedBy = playerId;
+          tx.set(ref, data);
+        }
+        joinedState = data;
+        return;
+      }
+
+      if (data.status !== 'lobby') {
+        throw new Error('Questa partita è già iniziata. Puoi rientrare solo se eri già presente.');
+      }
+      if ((data.players || []).length >= 6) {
+        throw new Error('La stanza è al completo (massimo 6 giocatori).');
+      }
+
+      const nextSeat = data.players.length;
+      data.players.push({
+        id: playerId,
+        name: cleanName,
+        isBot: false,
+        seatIndex: nextSeat,
+        chips: (data.settings && data.settings.startingChips) || 100,
+        eliminated: false
+      });
+
+      // Ricalcola suddivisione piatto se in lobby per mantenere la somma esatta
+      if (global.StoppaGame && data.players.length >= 3) {
+        const split = global.StoppaGame.computeDefaultPotSplit(
+          data.settings.misera,
+          data.players.length
+        );
+        data.settings.smallPotValue = split.smallPotValue;
+        data.settings.bigPotValue = split.bigPotValue;
+      }
+
+      data.version = (data.version || 1) + 1;
+      data.updatedAt = global.firebase.firestore.FieldValue.serverTimestamp();
+      data.updatedAtMs = Date.now();
+      data.updatedBy = playerId;
+      tx.set(ref, data);
+      joinedState = data;
+    });
+
+    saveRoomCode(roomCode);
+    updateUrlRoomParam(roomCode);
+    setConnectionStatus('online');
+    return { roomCode, state: joinedState };
+  }
+
+  /* ---- Modalità Locale Offline (prova con Bot senza Firebase) ---- */
+  function createLocalRoom(nickname, initialBotCount) {
+    const cleanName = saveNickname(nickname) || 'Giocatore';
+    const playerId = getOrCreatePlayerId();
+    const roomCode = 'LOCAL-BOT';
+    const botNames = ['Bot Beppe', 'Bot Carla', 'Bot Gino', 'Bot Marta', 'Bot Nino'];
+    const botCount = Math.max(0, Math.min(5, Number(initialBotCount == null ? 3 : initialBotCount)));
+
+    const state = global.StoppaGame.createRoomState(roomCode, {
+      id: playerId,
+      name: cleanName
+    });
+    state.isLocal = true;
+
+    const chosenBots = botNames.slice(0, botCount);
+    chosenBots.forEach((bName, i) => {
+      state.players.push({
+        id: 'bot_' + Math.random().toString(36).slice(2, 9) + '_' + i,
+        name: bName,
+        isBot: true,
+        seatIndex: state.players.length,
+        chips: state.settings.startingChips || 100,
+        eliminated: false
+      });
+    });
+
+    if (state.players.length >= 3) {
+      const split = global.StoppaGame.computeDefaultPotSplit(
+        state.settings.misera,
+        state.players.length
+      );
+      state.settings.smallPotValue = split.smallPotValue;
+      state.settings.bigPotValue = split.bigPotValue;
+    }
+
+    localMode = true;
+    localRoomState = global.StoppaGame.clone(state);
+    setConnectionStatus('local');
+    return { roomCode, state: global.StoppaGame.clone(localRoomState) };
+  }
+
+  function unsubscribeRoom() {
+    if (activeUnsubscribe) {
+      try { activeUnsubscribe(); } catch (e) {}
+      activeUnsubscribe = null;
+    }
+    lastAppliedVersion = 0;
+    localMode = false;
+    localRoomState = null;
+    localOnUpdate = null;
+    if (!isFirebaseConfigured() || !navigator.onLine) {
+      setConnectionStatus('offline');
+    }
+  }
+
+  function subscribeRoom(roomCode, onUpdate, onError) {
+    if (roomCode === 'LOCAL-BOT' && localMode && localRoomState) {
+      if (activeUnsubscribe) {
+        try { activeUnsubscribe(); } catch (e) {}
+        activeUnsubscribe = null;
+      }
+      localOnUpdate = onUpdate;
+      setConnectionStatus('local');
+      Promise.resolve().then(() => {
+        if (localMode && localOnUpdate === onUpdate && localRoomState) {
+          onUpdate(global.StoppaGame.clone(localRoomState), { fromCache: false });
+        }
+      });
+      return;
+    }
+
+    unsubscribeRoom();
+    const ref = getRoomRef(roomCode);
+    const localId = getOrCreatePlayerId();
+    setConnectionStatus('syncing');
+
+    activeUnsubscribe = ref.onSnapshot(
+      { includeMetadataChanges: true },
+      (snap) => {
+        if (snap.metadata && snap.metadata.fromCache && !navigator.onLine) {
+          setConnectionStatus('offline');
+        } else {
+          setConnectionStatus('online');
+        }
+
+        if (!snap.exists) {
+          if (onError) onError(new Error('La stanza non esiste più.'));
+          return;
+        }
+
+        const data = snap.data();
+        const incomingVersion = Number(data.version || 0);
+
+        // Anti-echo / anti-loop guard
+        if (isApplyingRemoteUpdate) return;
+        if (incomingVersion > 0 && incomingVersion < lastAppliedVersion) return;
+        if (
+          incomingVersion === lastAppliedVersion &&
+          data.updatedBy === localId &&
+          !snap.metadata.fromCache
+        ) {
+          return;
+        }
+
+        isApplyingRemoteUpdate = true;
+        try {
+          lastAppliedVersion = incomingVersion;
+          if (onUpdate) onUpdate(data, { fromCache: !!(snap.metadata && snap.metadata.fromCache) });
+        } finally {
+          isApplyingRemoteUpdate = false;
+        }
+      },
+      (err) => {
+        setConnectionStatus('offline');
+        if (onError) onError(err);
+      }
+    );
+  }
+
+  async function mutateRoom(roomCode, mutatorFn) {
+    if (localMode && roomCode === 'LOCAL-BOT' && localRoomState) {
+      const current = global.StoppaGame.clone(localRoomState);
+      const next = mutatorFn(current);
+      if (next === false || next === null) return null;
+      const finalState = next || current;
+      finalState.version = Number(localRoomState.version || 0) + 1;
+      finalState.updatedAtMs = Date.now();
+      finalState.updatedBy = getOrCreatePlayerId();
+      localRoomState = global.StoppaGame.clone(finalState);
+      if (localOnUpdate) {
+        localOnUpdate(global.StoppaGame.clone(localRoomState), { fromCache: false });
+      }
+      return global.StoppaGame.clone(localRoomState);
+    }
+
+    const firestore = ensureDb();
+    const ref = firestore.collection('rooms').doc(roomCode);
+    const localId = getOrCreatePlayerId();
+    setConnectionStatus('syncing');
+
+    let resultData = null;
+    try {
+      await firestore.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists) throw new Error('Stanza non trovata.');
+        const current = global.StoppaGame.clone(snap.data());
+        // Rimuovi timestamp Firestore server prima di mutare se presente
+        delete current.updatedAt;
+
+        const next = mutatorFn(current);
+        if (next === false || next === null) {
+          resultData = null;
+          return;
+        }
+        const finalState = next || current;
+        finalState.version = (Number(snap.data().version || 0)) + 1;
+        finalState.updatedAt = global.firebase.firestore.FieldValue.serverTimestamp();
+        finalState.updatedAtMs = Date.now();
+        finalState.updatedBy = localId;
+
+        tx.set(ref, finalState);
+        resultData = finalState;
+      });
+      setConnectionStatus('online');
+      return resultData;
+    } catch (err) {
+      if (!navigator.onLine) setConnectionStatus('offline');
+      else setConnectionStatus('online');
+      throw err;
+    }
+  }
+
+  global.StoppaSync = {
+    firebaseConfig,
+    isFirebaseConfigured,
+    onConnectionStatusChange,
+    getConnectionStatus: () => connectionStatus,
+    getOrCreatePlayerId,
+    getSavedNickname,
+    saveNickname,
+    getSavedRoomCode,
+    saveRoomCode,
+    generateRoomCode,
+    sanitizeRoomCode,
+    isValidRoomCode,
+    getRoomCodeFromUrl,
+    updateUrlRoomParam,
+    buildShareUrl,
+    shareRoomLink,
+    createRoom,
+    createLocalRoom,
+    isLocalMode: () => localMode,
+    joinRoom,
+    subscribeRoom,
+    unsubscribeRoom,
+    mutateRoom
+  };
+})(typeof window !== 'undefined' ? window : globalThis);
