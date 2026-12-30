@@ -289,6 +289,23 @@
     render();
   }
 
+  async function handleShareAppLink() {
+    const res = await Sync.shareAppLink();
+    if (res.ok) {
+      if (res.method === 'share') showToast('Link del gioco condiviso!', 'ok');
+      else showToast('Link del gioco copiato negli appunti!', 'ok');
+    } else if (res.method !== 'cancelled') {
+      showToast('Impossibile copiare automaticamente il link.', 'error');
+    }
+  }
+
+  async function handleCopyRoomCode() {
+    if (!state.roomCode) return;
+    const res = await Sync.copyText(state.roomCode);
+    if (res.ok) showToast(`Codice ${state.roomCode} copiato!`, 'ok');
+    else showToast('Impossibile copiare il codice.', 'error');
+  }
+
   async function handleShareLink() {
     if (!state.roomCode) return;
     if (state.room && state.room.isLocal) {
@@ -548,7 +565,10 @@
           ` : ''}
         </div>
 
-        <div class="mt-5 flex items-center justify-center gap-4 text-xs">
+        <div class="mt-5 flex flex-wrap items-center justify-center gap-2.5 text-xs">
+          <button type="button" id="btn-share-app" class="inline-flex items-center gap-1.5 rounded-full border border-amber-400/50 bg-emerald-900/75 px-4 py-2 font-bold text-amber-200 hover:bg-emerald-800 active:scale-95">
+            <i data-lucide="share-2" class="h-3.5 w-3.5 text-amber-300"></i> Condividi Link del Gioco
+          </button>
           <button type="button" data-open-modal="rules" class="inline-flex items-center gap-1.5 rounded-full border border-amber-400/25 bg-black/25 px-3.5 py-2 font-semibold text-emerald-100 hover:bg-black/40">
             <i data-lucide="book-open" class="h-3.5 w-3.5 text-amber-300"></i> Regolamento
           </button>
@@ -565,6 +585,7 @@
     `;
 
     document.getElementById('btn-local-bots')?.addEventListener('click', handleStartLocalBotRoom);
+    document.getElementById('btn-share-app')?.addEventListener('click', handleShareAppLink);
     document.getElementById('btn-create-room')?.addEventListener('click', handleCreateRoom);
     document.getElementById('btn-join-room')?.addEventListener('click', () => handleJoinRoom());
     document.getElementById('inp-code')?.addEventListener('input', (e) => {
@@ -630,7 +651,12 @@
             <p class="mt-1 text-[11px] text-emerald-200/80">Partita locale sul tuo dispositivo (nessun Firebase richiesto).</p>
           ` : `
             <p class="text-[10px] font-bold uppercase tracking-[0.22em] text-amber-200/80">Codice Stanza</p>
-            <p class="mt-0.5 text-3xl font-mono font-black tracking-[0.14em] text-amber-300">${esc(room.roomCode)}</p>
+            <div class="mt-0.5 flex items-center justify-center gap-2">
+              <p class="text-3xl font-mono font-black tracking-[0.14em] text-amber-300">${esc(room.roomCode)}</p>
+              <button type="button" id="btn-copy-code" class="rounded-xl border border-amber-400/35 bg-black/30 p-2 text-amber-200 hover:bg-black/50 active:scale-95" title="Copia codice stanza">
+                <i data-lucide="copy" class="h-4 w-4"></i>
+              </button>
+            </div>
             <button type="button" id="btn-share-room" class="gold-btn mt-3 w-full inline-flex items-center justify-center gap-2 rounded-2xl py-2.5 text-xs font-black">
               <i data-lucide="share-2" class="h-4 w-4"></i> Condividi Link Partita
             </button>
@@ -779,6 +805,7 @@
     `;
 
     document.getElementById('btn-leave-room')?.addEventListener('click', handleLeaveRoom);
+    document.getElementById('btn-copy-code')?.addEventListener('click', handleCopyRoomCode);
     document.getElementById('btn-share-room')?.addEventListener('click', handleShareLink);
     document.getElementById('btn-add-bot')?.addEventListener('click', handleAddBot);
     document.getElementById('btn-start-match')?.addEventListener('click', handleStartMatch);

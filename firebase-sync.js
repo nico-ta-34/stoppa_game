@@ -182,9 +182,20 @@
     } catch (e) {}
   }
 
+  function buildAppUrl() {
+    try {
+      if (window.location.protocol === 'file:') {
+        return 'https://nico-ta-34.github.io/stoppa_game/';
+      }
+      return window.location.origin + window.location.pathname;
+    } catch (e) {
+      return 'https://nico-ta-34.github.io/stoppa_game/';
+    }
+  }
+
   function buildShareUrl(roomCode) {
     const code = sanitizeRoomCode(roomCode);
-    return window.location.origin + window.location.pathname + '?room=' + encodeURIComponent(code);
+    return buildAppUrl() + '?room=' + encodeURIComponent(code);
   }
 
   function fallbackCopyText(text) {
@@ -207,14 +218,21 @@
     return ok;
   }
 
-  async function shareRoomLink(roomCode) {
-    const code = sanitizeRoomCode(roomCode);
-    const url = buildShareUrl(code);
-    const text = `Unisciti alla mia partita a La Stoppa! Codice stanza: ${code}`;
+  async function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return { ok: true, method: 'clipboard' };
+      } catch (e) {}
+    }
+    const copied = fallbackCopyText(text);
+    return { ok: copied, method: copied ? 'fallback' : 'error' };
+  }
 
+  async function shareUrl(title, text, url) {
     if (navigator.share) {
       try {
-        await navigator.share({ title: 'La Stoppa', text: text, url: url });
+        await navigator.share({ title: title, text: text, url: url });
         return { ok: true, method: 'share', url };
       } catch (err) {
         if (err && err.name === 'AbortError') {
@@ -222,16 +240,20 @@
         }
       }
     }
+    const res = await copyText(url);
+    return { ok: res.ok, method: res.method, url };
+  }
 
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      try {
-        await navigator.clipboard.writeText(url);
-        return { ok: true, method: 'clipboard', url };
-      } catch (e) {}
-    }
+  async function shareAppLink() {
+    const url = buildAppUrl();
+    return shareUrl('La Stoppa', 'Gioca a La Stoppa online con gli amici!', url);
+  }
 
-    const copied = fallbackCopyText(url);
-    return { ok: copied, method: copied ? 'fallback' : 'error', url };
+  async function shareRoomLink(roomCode) {
+    const code = sanitizeRoomCode(roomCode);
+    const url = buildShareUrl(code);
+    const text = `Unisciti alla mia partita a La Stoppa! Codice stanza: ${code}`;
+    return shareUrl('La Stoppa', text, url);
   }
 
   /* ---- Operazioni Firestore (stanze) ---- */
@@ -543,7 +565,10 @@
     isValidRoomCode,
     getRoomCodeFromUrl,
     updateUrlRoomParam,
+    buildAppUrl,
     buildShareUrl,
+    copyText,
+    shareAppLink,
     shareRoomLink,
     createRoom,
     createLocalRoom,
