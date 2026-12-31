@@ -26,6 +26,9 @@
     connStatus: Sync.getConnectionStatus(),
     loading: false,
     isSubmittingMove: false,
+    lobbySettingsQueue: Promise.resolve(),
+    dirtyLobbyInputId: '',
+    dirtyLobbyInputVal: '',
     errorMsg: '',
     betAmountDraft: null,
     stoppataSort: 'rank', // 'rank' | 'suit'
@@ -273,6 +276,8 @@
     state.savedRoomCode = '';
     state.view = 'home';
     state.isSubmittingMove = false;
+    state.dirtyLobbyInputId = '';
+    state.dirtyLobbyInputVal = '';
     state.activeModal = null;
     state.errorMsg = '';
     render();
@@ -370,22 +375,40 @@
     }
   }
 
-  async function updateLobbySettings(patchFn) {
-    if (!isHost()) return;
-    try {
-      await Sync.mutateRoom(state.roomCode, (cur) => {
-        if (cur.status !== 'lobby') return false;
-        patchFn(cur);
-        return cur;
-      });
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
+  function updateLobbySettings(patchFn) {
+    if (!isHost()) return Promise.resolve();
+    const nextTask = state.lobbySettingsQueue.then(async () => {
+      if (!isHost() || !state.roomCode) return;
+      try {
+        await Sync.mutateRoom(state.roomCode, (cur) => {
+          if (cur.status !== 'lobby') return false;
+          patchFn(cur);
+          return cur;
+        });
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+    state.lobbySettingsQueue = nextTask.catch(() => {});
+    return nextTask;
   }
 
   async function handleStartMatch() {
-    if (!isHost()) return;
+    if (!isHost() || state.isSubmittingMove) return;
+    state.isSubmittingMove = true;
     try {
+      const active = document.activeElement;
+      if (active && /^set-(chips|misera|small-pot|big-pot)$/.test(active.id)) {
+        active.blur();
+      }
+      await state.lobbySettingsQueue;
+      if (!state.room || state.room.status !== 'lobby') return;
+      const s = state.room.settings;
+      const potCheck = Game.validatePotSplit(s.misera, state.room.players.length, s.smallPotValue, s.bigPotValue);
+      if (!potCheck.valid) {
+        showToast(potCheck.error, 'error');
+        return;
+      }
       await Sync.mutateRoom(state.roomCode, (cur) => {
         if (cur.status !== 'lobby') return false;
         Game.startMatch(cur);
@@ -393,6 +416,8 @@
       });
     } catch (err) {
       showToast(err.message, 'error');
+    } finally {
+      state.isSubmittingMove = false;
     }
   }
 
@@ -637,6 +662,10 @@
 
   /* ---- 2. LOBBY ---- */
   function renderLobby() {
+    const activeEl = document.activeElement;
+    const focusedInputId = activeEl && /^set-(chips|misera|small-pot|big-pot)$/.test(activeEl.id)
+      ? activeEl.id
+      : '';
     const room = state.room;
     const host = isHost();
     const s = room.settings;
@@ -743,7 +772,7 @@
             </div>
             <div>
               <label class="mb-1 block text-[11px] font-bold text-emerald-100/90">Misera (entrata)</label>
-              <input id="set-misera" type="number" min="1" max="5000" step="1" value="${s.misera}" ${host ? '' : 'disabled'}
+              <input id="set-misera" type="number" min="${Game.MIN_MISERA || 2}" max="5000" step="1" value="${s.misera}" ${host ? '' : 'disabled'}
                 class="w-full rounded-xl border border-amber-400/25 bg-black/35 px-3 py-2 text-sm font-bold text-white outline-none focus:border-amber-300 disabled:opacity-60" />
             </div>
           </div>
@@ -843,14 +872,24 @@
     });
 
     if (host) {
+      ['set-chips', 'set-misera', 'set-small-pot', 'set-big-pot'].forEach((id) => {
+        document.getElementById(id)?.addEventListener('input', (e) => {
+          state.dirtyLobbyInputId = e.target.id;
+          state.dirtyLobbyInputVal = e.target.value;
+        });
+      });
       document.getElementById('set-chips')?.addEventListener('change', (e) => {
-        const val = Math.max(1, Math.floor(Number(e.target.value) || 100));
+        state.dirtyLobbyInputId = '';
+        state.dirtyLobbyInputVal = '';
+        const val = Math.max(Game.MIN_MISERA || 2, Math.floor(Number(e.target.value) || 100));
         updateLobbySettings((cur) => {
           cur.settings.startingChips = Math.max(val, cur.settings.misera);
         });
       });
       document.getElementById('set-misera')?.addEventListener('change', (e) => {
-        const val = Math.max(1, Math.floor(Number(e.target.value) || 10));
+        state.dirtyLobbyInputId = '';
+        state.dirtyLobbyInputVal = '';
+        const val = Math.max(Game.MIN_MISERA || 2, Math.floor(Number(e.target.value) || 10));
         updateLobbySettings((cur) => {
           cur.settings.misera = val;
           if (cur.settings.startingChips < val) cur.settings.startingChips = val * 10;
@@ -861,6 +900,8 @@
         });
       });
       document.getElementById('set-small-pot')?.addEventListener('change', (e) => {
+        state.dirtyLobbyInputId = '';
+        state.dirtyLobbyInputVal = '';
         const val = Math.max(1, Math.floor(Number(e.target.value) || 1));
         updateLobbySettings((cur) => {
           const cnt = Math.max(3, Math.min(6, cur.players.length));
@@ -871,11 +912,22 @@
         });
       });
       document.getElementById('set-big-pot')?.addEventListener('change', (e) => {
+        state.dirtyLobbyInputId = '';
+        state.dirtyLobbyInputVal = '';
         const val = Math.max(1, Math.floor(Number(e.target.value) || 1));
         updateLobbySettings((cur) => {
           cur.settings.bigPotValue = val;
         });
       });
+      if (focusedInputId) {
+        const el = document.getElementById(focusedInputId);
+        if (el) {
+          if (state.dirtyLobbyInputId === focusedInputId) {
+            el.value = state.dirtyLobbyInputVal;
+          }
+          el.focus();
+        }
+      }
       document.getElementById('btn-auto-split')?.addEventListener('click', () => {
         updateLobbySettings((cur) => {
           const cnt = Math.max(3, Math.min(6, cur.players.length));

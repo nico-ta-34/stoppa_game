@@ -58,6 +58,7 @@
   };
 
   const MAX_LOG_ENTRIES = 40;
+  const MIN_MISERA = 2;
 
   function clone(obj) {
     return JSON.parse(JSON.stringify(obj));
@@ -105,7 +106,7 @@
   /* ---- Calcolo suddivisione automatica piatto ---- */
   function computeDefaultPotSplit(misera, playerCount) {
     const n = Math.max(3, Math.min(6, Number(playerCount) || 4));
-    const m = Math.max(1, Math.floor(Number(misera) || 10));
+    const m = Math.max(MIN_MISERA, Math.floor(Number(misera) || 10));
     const cfg = DEAL_CONFIG[n];
     const numSmall = cfg.deals.length;
     const totalPot = m * n;
@@ -141,7 +142,7 @@
     const b = Math.floor(Number(bigPotValue) || 0);
     const numSmall = DEAL_CONFIG[n].deals.length;
     const totalPot = m * n;
-    if (m < 1) return { valid: false, error: 'La misera deve essere almeno 1.' };
+    if (m < MIN_MISERA) return { valid: false, error: 'La misera deve essere almeno 2 (per coprire tutti i piatti).' };
     if (s < 1 || b < 1) return { valid: false, error: 'Le quote devono essere almeno 1.' };
     if (s * numSmall + b !== totalPot) {
       return {
@@ -280,7 +281,7 @@
       chips: 100,
       eliminated: false
     }];
-    const settings = settingsOverride || createDefaultSettings(4);
+    const settings = settingsOverride || createDefaultSettings(3);
     return {
       roomCode: roomCode,
       hostId: hostPlayer.id,
@@ -301,7 +302,7 @@
       throw new Error('Servono da 3 a 6 giocatori per iniziare.');
     }
     const rand = rng || Math.random;
-    const m = Math.max(1, Math.floor(Number(room.settings.misera) || 10));
+    const m = Math.max(MIN_MISERA, Math.floor(Number(room.settings.misera) || 10));
     const startChips = Math.max(m, Math.floor(Number(room.settings.startingChips) || 100));
     room.settings.misera = m;
     room.settings.startingChips = startChips;
@@ -1131,7 +1132,7 @@
         canPlayAllAces: aces.length >= 2,
         aceCount: aces.length,
         fourOfAKindRanks: fourOfAKindRanks,
-        canPlayThreeAcesOutOfOrder: hasThreeAcesSpecial && aces.length >= 3,
+        canPlayThreeAcesOutOfOrder: false,
         canPass: false,
         remainingRanks: remainingRanks
       };
@@ -1548,6 +1549,7 @@
     RANK_SHORT,
     PRIMIERA_POINTS,
     DEAL_CONFIG,
+    MIN_MISERA,
     computeDefaultPotSplit,
     validatePotSplit,
     createDefaultSettings,
