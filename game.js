@@ -161,7 +161,9 @@
       misera: misera,
       smallPotValue: split.smallPotValue,
       bigPotValue: split.bigPotValue,
+      durationMode: 'rounds',
       totalRounds: 2,
+      totalHands: 1,
       variants: {
         poverello: true,
         ricchezza: true,
@@ -1352,6 +1354,13 @@
     const surviving = room.players.filter((p) => !p.eliminated && p.chips >= m);
     if (surviving.length < 3) return 'insufficient_players';
 
+    const mode = room.settings.durationMode || 'rounds';
+    if (mode === 'hands') {
+      const targetHands = Math.max(1, Math.floor(Number(room.settings.totalHands) || 1));
+      if (match.handNumber >= targetHands) return 'hands_completed';
+      return null;
+    }
+
     const done = match.dealersDoneThisRound.slice();
     if (!done.includes(match.dealerId)) done.push(match.dealerId);
     const allDone = surviving.every((p) => done.includes(p.id));
@@ -1387,8 +1396,26 @@
       return room;
     }
 
+    const mode = room.settings.durationMode || 'rounds';
     const allDone = surviving.every((p) => match.dealersDoneThisRound.includes(p.id));
-    if (allDone) {
+
+    if (mode === 'hands') {
+      const targetHands = Math.max(1, Math.floor(Number(room.settings.totalHands) || 1));
+      if (match.handNumber >= targetHands) {
+        room.status = 'finished';
+        room.finishReason = 'hands_completed';
+        addLog(
+          room,
+          targetHands === 1 ? 'Partita conclusa dopo 1 mano!' : `Partita conclusa dopo ${targetHands} mani!`,
+          'gold'
+        );
+        return room;
+      }
+      if (allDone) {
+        match.roundNumber += 1;
+        match.dealersDoneThisRound = [];
+      }
+    } else if (allDone) {
       if (match.roundNumber >= room.settings.totalRounds) {
         room.status = 'finished';
         room.finishReason = 'rounds_completed';
@@ -1416,6 +1443,66 @@
       p.eliminated = false;
     }
     return room;
+  }
+
+  function endMatchEarly(room) {
+    if (!room) return room;
+    room.status = 'finished';
+    room.finishReason = 'ended_by_host';
+    if (room.match) {
+      room.match.awaitingContinue = false;
+      room.match.lastResolution = null;
+      addLog(room, 'Partita interrotta dall\'host.', 'gold');
+    }
+    return room;
+  }
+
+  function leavePlayerDuringMatch(room, playerId) {
+    if (!room) return { removed: false, transferredHostId: null, remainingHumans: 0 };
+    const player = getPlayerById(room, playerId);
+    if (!player) return { removed: false, transferredHostId: room.hostId, remainingHumans: 0 };
+
+    const otherHumans = room.players.filter((p) => !p.isBot && p.id !== playerId);
+
+    if (room.status === 'lobby') {
+      room.players = room.players.filter((p) => p.id !== playerId);
+      room.players.forEach((p, idx) => { p.seatIndex = idx; });
+      if (room.hostId === playerId && otherHumans.length > 0) {
+        room.hostId = otherHumans[0].id;
+      }
+      if (room.players.length >= 3) {
+        const split = computeDefaultPotSplit(room.settings.misera, room.players.length);
+        room.settings.smallPotValue = split.smallPotValue;
+        room.settings.bigPotValue = split.bigPotValue;
+      }
+      return { removed: true, transferredHostId: room.hostId, remainingHumans: otherHumans.length };
+    }
+
+    if (room.status === 'playing' || room.status === 'hand_summary') {
+      // Mantiene player.id invariato per preservare tutte le mappe di room.match
+      player.originalName = player.originalName || player.name;
+      player.isBot = true;
+      player.abandoned = true;
+      if (!player.name.endsWith(' (Bot)')) {
+        player.name = player.originalName + ' (Bot)';
+      }
+      if (room.hostId === playerId && otherHumans.length > 0) {
+        room.hostId = otherHumans[0].id;
+        addLog(
+          room,
+          `${player.originalName} ha abbandonato: subentra un Bot. Nuovo host: ${otherHumans[0].name}.`,
+          'warn'
+        );
+      } else {
+        addLog(room, `${player.originalName} ha abbandonato: subentra un Bot.`, 'warn');
+      }
+      return { removed: false, transferredHostId: room.hostId, remainingHumans: otherHumans.length };
+    }
+
+    if (room.hostId === playerId && otherHumans.length > 0) {
+      room.hostId = otherHumans[0].id;
+    }
+    return { removed: false, transferredHostId: room.hostId, remainingHumans: otherHumans.length };
   }
 
   /* ---- IA Bot ---- */
@@ -1571,6 +1658,8 @@
     applyStoppataAction,
     advanceFromHandSummary,
     resetToLobby,
+    endMatchEarly,
+    leavePlayerDuringMatch,
     decideBotAction,
     getStandings,
     getPlayerById,

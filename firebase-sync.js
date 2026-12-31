@@ -338,9 +338,19 @@
       const existing = (data.players || []).find((p) => p.id === playerId);
 
       if (existing) {
-        // Riconnessione automatica alla propria mano/posto
+        // Riconnessione automatica alla propria mano/posto (ripristina controllo umano se era subentrato un Bot)
+        let changed = false;
+        if (existing.abandoned) {
+          existing.isBot = false;
+          existing.abandoned = false;
+          existing.name = existing.originalName || cleanName;
+          changed = true;
+        }
         if (data.status === 'lobby' && existing.name !== cleanName) {
           existing.name = cleanName;
+          changed = true;
+        }
+        if (changed) {
           data.version = (data.version || 1) + 1;
           data.updatedAt = global.firebase.firestore.FieldValue.serverTimestamp();
           data.updatedAtMs = Date.now();

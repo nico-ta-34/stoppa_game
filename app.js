@@ -493,6 +493,16 @@
     }
   }
 
+  function formatMatchProgress(room) {
+    const match = room.match;
+    const s = room.settings || {};
+    if ((s.durationMode || 'rounds') === 'hands') {
+      const target = Math.max(1, Math.floor(Number(s.totalHands) || 1));
+      return `Mano ${match.handNumber}/${target}`;
+    }
+    return `Giro ${match.roundNumber}/${s.totalRounds} · Mano ${match.handNumber}`;
+  }
+
   async function handleBackToLobby() {
     if (!isHost() || state.isSubmittingMove) return;
     state.isSubmittingMove = true;
@@ -506,6 +516,71 @@
     } finally {
       state.isSubmittingMove = false;
     }
+  }
+
+  async function handleEndMatchEarly() {
+    if (!isHost() || state.isSubmittingMove) return;
+    state.activeModal = null;
+    state.isSubmittingMove = true;
+    try {
+      await Sync.mutateRoom(state.roomCode, (cur) => {
+        Game.endMatchEarly(cur);
+        return cur;
+      });
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      state.isSubmittingMove = false;
+    }
+  }
+
+  async function handleAbortToLobby() {
+    if (!isHost() || state.isSubmittingMove) return;
+    state.activeModal = null;
+    state.isSubmittingMove = true;
+    try {
+      await Sync.mutateRoom(state.roomCode, (cur) => {
+        Game.resetToLobby(cur);
+        return cur;
+      });
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      state.isSubmittingMove = false;
+    }
+  }
+
+  async function handleAbandonMatch() {
+    if (state.isSubmittingMove) return;
+    state.activeModal = null;
+    if (state.room && !state.room.isLocal && state.roomCode) {
+      state.isSubmittingMove = true;
+      try {
+        await Sync.mutateRoom(state.roomCode, (cur) => {
+          Game.leavePlayerDuringMatch(cur, state.localPlayerId);
+          return cur;
+        });
+      } catch (err) {
+        console.warn('[Leave] Errore uscita partita:', err);
+      } finally {
+        state.isSubmittingMove = false;
+      }
+    }
+    handleLeaveRoom();
+  }
+
+  async function handleLeaveLobby() {
+    if (state.room && !state.room.isLocal && state.roomCode && state.room.status === 'lobby') {
+      try {
+        await Sync.mutateRoom(state.roomCode, (cur) => {
+          Game.leavePlayerDuringMatch(cur, state.localPlayerId);
+          return cur;
+        });
+      } catch (err) {
+        console.warn('[Leave] Errore uscita lobby:', err);
+      }
+    }
+    handleLeaveRoom();
   }
 
   /* ---- Rendering principale ---- */
@@ -675,6 +750,8 @@
     const potCheck = Game.validatePotSplit(s.misera, potCount, s.smallPotValue, s.bigPotValue);
     const totalPot = s.misera * potCount;
     const canStart = host && n >= 3 && n <= 6 && potCheck.valid;
+    const durationMode = s.durationMode || 'rounds';
+    const totalHands = Math.max(1, Math.floor(Number(s.totalHands) || 1));
     const vars = s.variants || {};
 
     const variantRows = [
@@ -799,17 +876,40 @@
             ${!potCheck.valid ? `<p class="text-[10px] font-bold text-red-300">${esc(potCheck.error)}</p>` : ''}
           </div>
 
-          <!-- Durata giri -->
-          <div>
-            <label class="mb-1.5 block text-[11px] font-bold text-emerald-100/90">Giri completi di mazzieri</label>
-            <div class="grid grid-cols-4 gap-2">
-              ${[1, 2, 3, 5].map((g) => `
-                <button type="button" data-set-rounds="${g}" ${host ? '' : 'disabled'}
-                  class="rounded-xl border py-2 text-xs font-extrabold transition ${s.totalRounds === g ? 'border-amber-300 bg-amber-400/20 text-amber-200' : 'border-white/10 bg-black/25 text-emerald-100/80'} disabled:opacity-60">
-                  ${g} ${g === 1 ? 'giro' : 'giri'}
-                </button>
-              `).join('')}
+          <!-- Durata partita -->
+          <div class="space-y-2">
+            <label class="block text-[11px] font-bold text-emerald-100/90">Durata partita</label>
+            <div class="grid grid-cols-2 gap-1.5 rounded-xl bg-black/30 p-1 border border-white/10">
+              <button type="button" data-set-duration-mode="rounds" ${host ? '' : 'disabled'}
+                class="rounded-lg py-1.5 text-[11px] font-extrabold transition ${durationMode === 'rounds' ? 'bg-amber-400 text-felt-950 shadow' : 'text-emerald-100/80'} disabled:opacity-70">
+                Giri di mazzieri
+              </button>
+              <button type="button" data-set-duration-mode="hands" ${host ? '' : 'disabled'}
+                class="rounded-lg py-1.5 text-[11px] font-extrabold transition ${durationMode === 'hands' ? 'bg-amber-400 text-felt-950 shadow' : 'text-emerald-100/80'} disabled:opacity-70">
+                Numero di mani
+              </button>
             </div>
+            ${durationMode === 'rounds' ? `
+              <div class="grid grid-cols-4 gap-2">
+                ${[1, 2, 3, 5].map((g) => `
+                  <button type="button" data-set-rounds="${g}" ${host ? '' : 'disabled'}
+                    class="rounded-xl border py-1.5 px-1 text-center transition ${s.totalRounds === g ? 'border-amber-300 bg-amber-400/20 text-amber-200' : 'border-white/10 bg-black/25 text-emerald-100/80'} disabled:opacity-60">
+                    <span class="block text-xs font-extrabold">${g} ${g === 1 ? 'giro' : 'giri'}</span>
+                    <span class="block text-[9px] opacity-75">${g * potCount} mani</span>
+                  </button>
+                `).join('')}
+              </div>
+            ` : `
+              <div class="grid grid-cols-4 gap-2">
+                ${[1, 3, 5, 10].map((h) => `
+                  <button type="button" data-set-hands="${h}" ${host ? '' : 'disabled'}
+                    class="rounded-xl border py-2 text-xs font-extrabold transition ${totalHands === h ? 'border-amber-300 bg-amber-400/20 text-amber-200' : 'border-white/10 bg-black/25 text-emerald-100/80'} disabled:opacity-60">
+                    ${h} ${h === 1 ? 'mano' : 'mani'}
+                  </button>
+                `).join('')}
+              </div>
+              <p class="text-[10px] text-emerald-200/75 text-center">La partita termina dopo <strong>${totalHands} ${totalHands === 1 ? 'mano' : 'mani'}</strong>.</p>
+            `}
           </div>
 
           <!-- Chiusura Stoppata (FISSA) -->
@@ -862,7 +962,7 @@
       </div>
     `;
 
-    document.getElementById('btn-leave-room')?.addEventListener('click', handleLeaveRoom);
+    document.getElementById('btn-leave-room')?.addEventListener('click', handleLeaveLobby);
     document.getElementById('btn-copy-code')?.addEventListener('click', handleCopyRoomCode);
     document.getElementById('btn-share-room')?.addEventListener('click', handleShareLink);
     document.getElementById('btn-add-bot')?.addEventListener('click', handleAddBot);
@@ -936,10 +1036,31 @@
           cur.settings.bigPotValue = split.bigPotValue;
         });
       });
+      document.querySelectorAll('[data-set-duration-mode]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const mode = btn.getAttribute('data-set-duration-mode');
+          updateLobbySettings((cur) => {
+            cur.settings.durationMode = mode === 'hands' ? 'hands' : 'rounds';
+            if (!cur.settings.totalHands) cur.settings.totalHands = 1;
+          });
+        });
+      });
       document.querySelectorAll('[data-set-rounds]').forEach((btn) => {
         btn.addEventListener('click', () => {
           const g = Number(btn.getAttribute('data-set-rounds'));
-          updateLobbySettings((cur) => { cur.settings.totalRounds = g; });
+          updateLobbySettings((cur) => {
+            cur.settings.durationMode = 'rounds';
+            cur.settings.totalRounds = g;
+          });
+        });
+      });
+      document.querySelectorAll('[data-set-hands]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const h = Number(btn.getAttribute('data-set-hands'));
+          updateLobbySettings((cur) => {
+            cur.settings.durationMode = 'hands';
+            cur.settings.totalHands = h;
+          });
         });
       });
       document.querySelectorAll('[data-toggle-variant]').forEach((btn) => {
@@ -996,7 +1117,7 @@
           </div>
           <div class="text-center min-w-0">
             <p class="text-[10px] font-bold uppercase tracking-wider text-amber-200 truncate">${phaseLabel}</p>
-            <p class="text-[9px] text-emerald-200/75">Giro ${match.roundNumber}/${room.settings.totalRounds} · Mano ${match.handNumber}</p>
+            <p class="text-[9px] text-emerald-200/75">${formatMatchProgress(room)}</p>
           </div>
           <div class="flex items-center gap-1 shrink-0">
             <button type="button" data-open-modal="standings" class="rounded-lg bg-white/10 p-1.5 text-amber-200" title="Classifica">
@@ -1004,6 +1125,9 @@
             </button>
             <button type="button" data-open-modal="rules" class="rounded-lg bg-white/10 p-1.5 text-emerald-100" title="Regole">
               <i data-lucide="help-circle" class="h-3.5 w-3.5"></i>
+            </button>
+            <button type="button" data-open-modal="leave_menu" class="rounded-lg bg-red-950/75 border border-red-400/35 p-1.5 text-red-200 hover:bg-red-900/75" title="${isHost() ? 'Interrompi o esci' : 'Abbandona partita'}">
+              <i data-lucide="log-out" class="h-3.5 w-3.5"></i>
             </button>
           </div>
         </div>
@@ -1488,9 +1612,17 @@
     const isEnding = Boolean(sum.willFinishMatch);
 
     appEl.innerHTML = `
-      <div class="mx-auto flex w-full max-w-lg flex-1 flex-col px-3.5 py-4 pb-24 space-y-3">
+      <div class="mx-auto flex w-full max-w-lg flex-1 flex-col px-3.5 py-3 pb-24 space-y-3">
+        <div class="flex items-center justify-between gap-2">
+          ${connectionBadgeHTML()}
+          <button type="button" data-open-modal="leave_menu" class="inline-flex items-center gap-1.5 rounded-xl border border-red-400/40 bg-red-950/70 px-3 py-1.5 text-xs font-bold text-red-200 hover:bg-red-900/70 active:scale-95">
+            <i data-lucide="log-out" class="h-3.5 w-3.5"></i>
+            ${host ? 'Interrompi / Esci' : 'Abbandona'}
+          </button>
+        </div>
+
         <div class="gold-card rounded-3xl p-5 text-center">
-          <p class="text-[10px] font-bold uppercase tracking-[0.2em] text-emerald-200/80">Giro ${match.roundNumber}/${room.settings.totalRounds} · Mano ${match.handNumber}</p>
+          <p class="text-[10px] font-bold uppercase tracking-[0.2em] text-emerald-200/80">${formatMatchProgress(room)}</p>
           <h2 class="mt-1 text-2xl font-black text-amber-300">${esc(sum.title)}</h2>
           <p class="mt-1.5 text-xs text-emerald-100/90 leading-relaxed">${esc(sum.subtitle)}</p>
           ${sum.totalCollected > 0 ? `
@@ -1555,6 +1687,7 @@
     `;
 
     document.getElementById('btn-next-hand')?.addEventListener('click', handleNextHand);
+    bindCommonModalTriggers();
   }
 
   /* ---- 5. CLASSIFICA FINALE / PODIO ---- */
@@ -1563,9 +1696,17 @@
     const standings = Game.getStandings(room);
     const host = isHost();
     const medals = ['🥇', '🥈', '🥉'];
-    const reasonText = room.finishReason === 'insufficient_players'
-      ? 'Partita conclusa: meno di 3 giocatori rimasti con la misera.'
-      : `Completati tutti i ${room.settings.totalRounds} giri di mazzieri!`;
+    let reasonText = '';
+    if (room.finishReason === 'insufficient_players') {
+      reasonText = 'Partita conclusa: meno di 3 giocatori rimasti con la misera.';
+    } else if (room.finishReason === 'ended_by_host') {
+      reasonText = 'Partita interrotta dall\'host.';
+    } else if (room.finishReason === 'hands_completed') {
+      const th = Math.max(1, Math.floor(Number(room.settings.totalHands) || 1));
+      reasonText = th === 1 ? 'Completata 1 mano!' : `Completate tutte le ${th} mani!`;
+    } else {
+      reasonText = `Completati tutti i ${room.settings.totalRounds} giri di mazzieri!`;
+    }
 
     appEl.innerHTML = `
       <div class="mx-auto flex w-full max-w-lg flex-1 flex-col justify-center px-4 py-6 space-y-4">
@@ -1613,7 +1754,7 @@
     `;
 
     document.getElementById('btn-back-lobby')?.addEventListener('click', handleBackToLobby);
-    document.getElementById('btn-leave-final')?.addEventListener('click', handleLeaveRoom);
+    document.getElementById('btn-leave-final')?.addEventListener('click', handleAbandonMatch);
   }
 
   /* ---- MODALI (Regolamento & Classifica live) ---- */
@@ -1684,8 +1825,72 @@
           </div>
         </div>
       `;
+    } else if (state.activeModal === 'leave_menu' && state.room) {
+      const host = isHost();
+      const otherHumans = (state.room.players || []).filter((p) => !p.isBot && p.id !== state.localPlayerId);
+      const abandonDesc = state.room.isLocal
+        ? 'Torna alla schermata Home.'
+        : otherHumans.length > 0
+          ? `Trasferisce l'Host a ${esc(otherHumans[0].name)} e mette un Bot al tuo posto.`
+          : 'Esce dalla stanza e torna alla Home.';
+
+      modalRoot.innerHTML = host ? `
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm" id="modal-backdrop">
+          <div class="gold-card w-full max-w-sm rounded-3xl p-5 space-y-3">
+            <div class="flex items-center justify-between">
+              <h3 class="text-base font-black text-amber-300">Gestione Partita</h3>
+              <button type="button" id="btn-close-modal" class="rounded-lg p-1 text-emerald-200 hover:bg-white/10"><i data-lucide="x" class="h-4 w-4"></i></button>
+            </div>
+            <p class="text-xs text-emerald-100/85">Scegli come vuoi procedere:</p>
+            <div class="space-y-2">
+              <button type="button" id="btn-end-match-now" class="w-full rounded-2xl border border-amber-400/50 bg-amber-500/20 px-4 py-3 text-left hover:bg-amber-500/30 active:scale-[0.99]">
+                <span class="block text-sm font-black text-amber-200">Termina partita ora</span>
+                <span class="block text-[10px] text-amber-100/80">Mostra subito la Classifica Finale a tutti</span>
+              </button>
+              <button type="button" id="btn-abort-to-lobby" class="w-full rounded-2xl border border-emerald-400/40 bg-emerald-900/70 px-4 py-3 text-left hover:bg-emerald-800/80 active:scale-[0.99]">
+                <span class="block text-sm font-black text-emerald-100">Torna in Lobby</span>
+                <span class="block text-[10px] text-emerald-200/80">Interrompe la partita e riporta gli stessi giocatori in lobby</span>
+              </button>
+              <button type="button" id="btn-abandon-room" class="w-full rounded-2xl border border-red-400/45 bg-red-950/75 px-4 py-3 text-left hover:bg-red-900/75 active:scale-[0.99]">
+                <span class="block text-sm font-black text-red-200">Abbandona stanza</span>
+                <span class="block text-[10px] text-red-100/80">${abandonDesc}</span>
+              </button>
+            </div>
+            <button type="button" id="btn-cancel-leave" class="w-full rounded-xl border border-white/15 bg-black/25 py-2.5 text-xs font-bold text-emerald-100 hover:bg-white/10">
+              Annulla
+            </button>
+          </div>
+        </div>
+      ` : `
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm" id="modal-backdrop">
+          <div class="gold-card w-full max-w-sm rounded-3xl p-5 space-y-3.5">
+            <div class="flex items-center justify-between">
+              <h3 class="text-base font-black text-amber-300">Abbandona Partita</h3>
+              <button type="button" id="btn-close-modal" class="rounded-lg p-1 text-emerald-200 hover:bg-white/10"><i data-lucide="x" class="h-4 w-4"></i></button>
+            </div>
+            <p class="text-xs text-emerald-100/90 leading-relaxed">
+              Vuoi abbandonare la partita? Un <strong>Bot</strong> continuerà a giocare al tuo posto così gli altri potranno proseguire senza blocchi.
+            </p>
+            <div class="grid grid-cols-2 gap-2">
+              <button type="button" id="btn-cancel-leave" class="rounded-xl border border-white/15 bg-black/30 py-2.5 text-xs font-bold text-emerald-100 hover:bg-white/10">
+                Annulla
+              </button>
+              <button type="button" id="btn-abandon-room" class="rounded-xl border border-red-400/50 bg-red-900/85 py-2.5 text-xs font-black text-red-100 hover:bg-red-800">
+                Abbandona partita
+              </button>
+            </div>
+          </div>
+        </div>
+      `;
     }
 
+    document.getElementById('btn-end-match-now')?.addEventListener('click', handleEndMatchEarly);
+    document.getElementById('btn-abort-to-lobby')?.addEventListener('click', handleAbortToLobby);
+    document.getElementById('btn-abandon-room')?.addEventListener('click', handleAbandonMatch);
+    document.getElementById('btn-cancel-leave')?.addEventListener('click', () => {
+      state.activeModal = null;
+      renderModal();
+    });
     document.getElementById('btn-close-modal')?.addEventListener('click', () => {
       state.activeModal = null;
       renderModal();
