@@ -25,6 +25,7 @@
     savedRoomCode: Sync.getSavedRoomCode(),
     connStatus: Sync.getConnectionStatus(),
     loading: false,
+    isSubmittingMove: false,
     errorMsg: '',
     betAmountDraft: null,
     stoppataSort: 'rank', // 'rank' | 'suit'
@@ -141,7 +142,7 @@
     clearBotTimer();
     state.botTimerKey = key;
 
-    const delay = room.match.phase === 'stoppata' ? 750 : 950;
+    const delay = room.match.phase === 'stoppata' ? 450 : 600;
     state.botTimer = setTimeout(async () => {
       state.botTimer = null;
       state.botTimerKey = '';
@@ -161,7 +162,7 @@
             Game.applyStoppataAction(cur, activePid, action);
           }
           return cur;
-        });
+        }, { fast: true, baseState: state.room });
       } catch (err) {
         console.warn('[Bot] Errore mossa bot:', err);
       }
@@ -271,6 +272,7 @@
     state.roomCode = '';
     state.savedRoomCode = '';
     state.view = 'home';
+    state.isSubmittingMove = false;
     state.activeModal = null;
     state.errorMsg = '';
     render();
@@ -396,17 +398,28 @@
 
   /* ---- Azioni di Gioco ---- */
   async function handleBetAction(action) {
+    if (state.isSubmittingMove) return;
+    state.isSubmittingMove = true;
     try {
       await Sync.mutateRoom(state.roomCode, (cur) => {
         Game.applyBetAction(cur, state.localPlayerId, action);
         return cur;
-      });
+      }, { fast: true, baseState: state.room });
     } catch (err) {
       showToast(err.message, 'error');
+    } finally {
+      state.isSubmittingMove = false;
     }
   }
 
   async function handleContinueShowdown() {
+    if (state.isSubmittingMove) return;
+    state.isSubmittingMove = true;
+    const btn = document.getElementById('btn-continue-showdown');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Attendere...';
+    }
     try {
       await Sync.mutateRoom(state.roomCode, (cur) => {
         if (!cur.match || !cur.match.awaitingContinue) return false;
@@ -414,43 +427,59 @@
         return cur;
       });
     } catch (err) {
+      if (btn && btn.isConnected) {
+        btn.disabled = false;
+        btn.textContent = 'Continua';
+      }
       showToast(err.message, 'error');
+    } finally {
+      state.isSubmittingMove = false;
     }
   }
 
   async function handleStoppataAction(action) {
+    if (state.isSubmittingMove) return;
+    state.isSubmittingMove = true;
     try {
       await Sync.mutateRoom(state.roomCode, (cur) => {
         Game.applyStoppataAction(cur, state.localPlayerId, action);
         return cur;
-      });
+      }, { fast: true, baseState: state.room });
     } catch (err) {
       showToast(err.message, 'error');
+    } finally {
+      state.isSubmittingMove = false;
     }
   }
 
   async function handleNextHand() {
-    if (!isHost()) return;
+    if (!isHost() || state.isSubmittingMove) return;
+    state.isSubmittingMove = true;
     try {
       await Sync.mutateRoom(state.roomCode, (cur) => {
         if (cur.status !== 'hand_summary') return false;
         Game.advanceFromHandSummary(cur);
         return cur;
-      });
+      }, { fast: true, baseState: state.room });
     } catch (err) {
       showToast(err.message, 'error');
+    } finally {
+      state.isSubmittingMove = false;
     }
   }
 
   async function handleBackToLobby() {
-    if (!isHost()) return;
+    if (!isHost() || state.isSubmittingMove) return;
+    state.isSubmittingMove = true;
     try {
       await Sync.mutateRoom(state.roomCode, (cur) => {
         Game.resetToLobby(cur);
         return cur;
-      });
+      }, { fast: true, baseState: state.room });
     } catch (err) {
       showToast(err.message, 'error');
+    } finally {
+      state.isSubmittingMove = false;
     }
   }
 
@@ -1623,6 +1652,27 @@
       state.connStatus = st;
       if (state.view === 'home' || (state.room && state.room.status === 'lobby')) {
         render();
+      }
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (
+        document.visibilityState === 'visible' &&
+        state.view === 'room' &&
+        state.roomCode &&
+        !(state.room && state.room.isLocal)
+      ) {
+        Sync.refreshRoom(state.roomCode).then(() => scheduleBotTurnIfNeeded());
+      }
+    });
+
+    window.addEventListener('online', () => {
+      if (
+        state.view === 'room' &&
+        state.roomCode &&
+        !(state.room && state.room.isLocal)
+      ) {
+        Sync.refreshRoom(state.roomCode, { force: true }).then(() => scheduleBotTurnIfNeeded());
       }
     });
 

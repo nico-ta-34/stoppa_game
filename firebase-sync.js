@@ -35,6 +35,13 @@
   let activeUnsubscribe = null;
   let isApplyingRemoteUpdate = false;
   let lastAppliedVersion = 0;
+  let lastConfirmedVersion = 0;
+  let lastAppliedUpdatedBy = '';
+  let lastAppliedUpdatedAtMs = 0;
+  let latestRoomState = null;
+  let activeRoomCode = '';
+  let activeOnUpdate = null;
+  let lastRefreshAtMs = 0;
   let connectionStatus = 'offline';
   let connectionListeners = [];
   let localMode = false;
@@ -67,6 +74,12 @@
         appInstance = global.firebase.initializeApp(firebaseConfig);
       }
       db = global.firebase.firestore();
+      try {
+        db.settings({
+          experimentalAutoDetectLongPolling: true,
+          merge: true
+        });
+      } catch (e) {}
     }
     return db;
   }
@@ -296,6 +309,7 @@
     });
 
     await firestore.collection('rooms').doc(roomCode).set(payload);
+    latestRoomState = global.StoppaGame.clone(state);
     saveRoomCode(roomCode);
     updateUrlRoomParam(roomCode);
     setConnectionStatus('online');
@@ -372,6 +386,11 @@
       joinedState = data;
     });
 
+    if (joinedState) {
+      const cleanJoined = global.StoppaGame.clone(joinedState);
+      delete cleanJoined.updatedAt;
+      latestRoomState = cleanJoined;
+    }
     saveRoomCode(roomCode);
     updateUrlRoomParam(roomCode);
     setConnectionStatus('online');
@@ -425,11 +444,57 @@
       activeUnsubscribe = null;
     }
     lastAppliedVersion = 0;
+    lastConfirmedVersion = 0;
+    lastAppliedUpdatedBy = '';
+    lastAppliedUpdatedAtMs = 0;
+    latestRoomState = null;
+    activeRoomCode = '';
+    activeOnUpdate = null;
+    lastRefreshAtMs = 0;
     localMode = false;
     localRoomState = null;
     localOnUpdate = null;
     if (!isFirebaseConfigured() || !navigator.onLine) {
       setConnectionStatus('offline');
+    }
+  }
+
+  function applyIncomingRoomData(data, meta, onUpdate) {
+    const incomingVersion = Number(data.version || 0);
+    const incomingBy = String(data.updatedBy || '');
+    const incomingAtMs = Number(data.updatedAtMs || 0);
+    const fromCache = !!(meta && meta.fromCache);
+    const hasPendingWrites = !!(meta && meta.hasPendingWrites);
+    const forceApply = !!(meta && meta.forceApply);
+
+    if (!fromCache && !hasPendingWrites && incomingVersion > lastConfirmedVersion) {
+      lastConfirmedVersion = incomingVersion;
+    }
+
+    // Anti-echo / anti-loop / anti-duplicate metadata snapshot guard
+    if (!forceApply) {
+      if (isApplyingRemoteUpdate) return;
+      if (incomingVersion > 0 && incomingVersion < lastAppliedVersion) return;
+      if (
+        incomingVersion === lastAppliedVersion &&
+        incomingBy === lastAppliedUpdatedBy &&
+        incomingAtMs === lastAppliedUpdatedAtMs
+      ) {
+        return;
+      }
+    }
+
+    isApplyingRemoteUpdate = true;
+    try {
+      lastAppliedVersion = incomingVersion;
+      lastAppliedUpdatedBy = incomingBy;
+      lastAppliedUpdatedAtMs = incomingAtMs;
+      const cleanCopy = global.StoppaGame.clone(data);
+      delete cleanCopy.updatedAt;
+      latestRoomState = cleanCopy;
+      if (onUpdate) onUpdate(data, { fromCache, hasPendingWrites });
+    } finally {
+      isApplyingRemoteUpdate = false;
     }
   }
 
@@ -450,8 +515,9 @@
     }
 
     unsubscribeRoom();
+    activeRoomCode = roomCode;
+    activeOnUpdate = onUpdate;
     const ref = getRoomRef(roomCode);
-    const localId = getOrCreatePlayerId();
     setConnectionStatus('syncing');
 
     activeUnsubscribe = ref.onSnapshot(
@@ -468,27 +534,7 @@
           return;
         }
 
-        const data = snap.data();
-        const incomingVersion = Number(data.version || 0);
-
-        // Anti-echo / anti-loop guard
-        if (isApplyingRemoteUpdate) return;
-        if (incomingVersion > 0 && incomingVersion < lastAppliedVersion) return;
-        if (
-          incomingVersion === lastAppliedVersion &&
-          data.updatedBy === localId &&
-          !snap.metadata.fromCache
-        ) {
-          return;
-        }
-
-        isApplyingRemoteUpdate = true;
-        try {
-          lastAppliedVersion = incomingVersion;
-          if (onUpdate) onUpdate(data, { fromCache: !!(snap.metadata && snap.metadata.fromCache) });
-        } finally {
-          isApplyingRemoteUpdate = false;
-        }
+        applyIncomingRoomData(snap.data(), snap.metadata || {}, onUpdate);
       },
       (err) => {
         setConnectionStatus('offline');
@@ -497,7 +543,48 @@
     );
   }
 
-  async function mutateRoom(roomCode, mutatorFn) {
+  async function refreshRoom(roomCode, options) {
+    if (localMode || !roomCode || roomCode === 'LOCAL-BOT' || !isFirebaseConfigured()) {
+      return null;
+    }
+    const force = !!(options && options.force);
+    const now = Date.now();
+    if (!force && now - lastRefreshAtMs < 1500) {
+      return null;
+    }
+    lastRefreshAtMs = now;
+
+    try {
+      const ref = getRoomRef(roomCode);
+      let snap = null;
+      try {
+        snap = await ref.get({ source: 'server' });
+      } catch (e) {
+        snap = await ref.get();
+      }
+      if (snap && snap.exists) {
+        setConnectionStatus('online');
+        const data = snap.data();
+        if (activeRoomCode === roomCode && activeOnUpdate) {
+          applyIncomingRoomData(
+            data,
+            {
+              fromCache: false,
+              hasPendingWrites: false,
+              forceApply: !!(options && options.forceApply)
+            },
+            activeOnUpdate
+          );
+        }
+        return data;
+      }
+    } catch (err) {
+      if (!navigator.onLine) setConnectionStatus('offline');
+    }
+    return null;
+  }
+
+  async function mutateRoom(roomCode, mutatorFn, options) {
     if (localMode && roomCode === 'LOCAL-BOT' && localRoomState) {
       const current = global.StoppaGame.clone(localRoomState);
       const next = mutatorFn(current);
@@ -516,6 +603,50 @@
     const firestore = ensureDb();
     const ref = firestore.collection('rooms').doc(roomCode);
     const localId = getOrCreatePlayerId();
+
+    // Percorso veloce ottimistico (singolo scrittore di turno / bot / host)
+    if (options && options.fast) {
+      const base = options.baseState || latestRoomState;
+      if (base) {
+        const current = global.StoppaGame.clone(base);
+        delete current.updatedAt;
+
+        const next = mutatorFn(current);
+        if (next === false || next === null) return null;
+
+        const finalState = next || current;
+        finalState.version = Number(base.version || 0) + 1;
+        finalState.updatedAtMs = Date.now();
+        finalState.updatedBy = localId;
+
+        const payload = Object.assign({}, finalState, {
+          updatedAt: global.firebase.firestore.FieldValue.serverTimestamp()
+        });
+
+        setConnectionStatus('syncing');
+        try {
+          await ref.set(payload);
+          const cleanCopy = global.StoppaGame.clone(finalState);
+          delete cleanCopy.updatedAt;
+          latestRoomState = cleanCopy;
+          setConnectionStatus('online');
+          return finalState;
+        } catch (err) {
+          // Rollback anti-echo guard per non scartare lo snapshot di ripristino del server
+          lastAppliedVersion = lastConfirmedVersion;
+          lastAppliedUpdatedBy = '';
+          lastAppliedUpdatedAtMs = 0;
+          if (navigator.onLine) {
+            refreshRoom(roomCode, { force: true, forceApply: true }).catch(() => {});
+            setConnectionStatus('online');
+          } else {
+            setConnectionStatus('offline');
+          }
+          throw err;
+        }
+      }
+    }
+
     setConnectionStatus('syncing');
 
     let resultData = null;
@@ -541,6 +672,11 @@
         tx.set(ref, finalState);
         resultData = finalState;
       });
+      if (resultData) {
+        const cleanCopy = global.StoppaGame.clone(resultData);
+        delete cleanCopy.updatedAt;
+        latestRoomState = cleanCopy;
+      }
       setConnectionStatus('online');
       return resultData;
     } catch (err) {
@@ -576,6 +712,7 @@
     joinRoom,
     subscribeRoom,
     unsubscribeRoom,
+    refreshRoom,
     mutateRoom
   };
 })(typeof window !== 'undefined' ? window : globalThis);
