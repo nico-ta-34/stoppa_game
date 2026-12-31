@@ -710,6 +710,17 @@
           ${Cards.renderCardHTML({ id: 's6', suit: 'spade', rank: 6 }, { size: 'xs' })}
           ${Cards.renderCardHTML({ id: 'b10', suit: 'bastoni', rank: 10 }, { size: 'xs' })}
         </div>
+
+        <div class="mt-5 rounded-2xl border border-white/10 bg-black/25 px-3.5 py-2.5 text-center text-[10px] leading-relaxed text-emerald-100/75">
+          <div class="mb-1 inline-flex items-center gap-1.5 font-bold text-amber-200/95">
+            <span class="rounded-md border border-amber-400/50 bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-black text-amber-300">18+</span>
+            <span>Solo fiches virtuali · Nessun denaro reale</span>
+          </div>
+          <p>
+            Gioco a puro scopo ricreativo: le fiches sono virtuali, prive di valore economico e non convertibili in denaro o premi.
+            Non è un gioco d'azzardo reale; gioca responsabilmente.
+          </p>
+        </div>
       </div>
     `;
 
@@ -940,7 +951,7 @@
           </div>
 
           <p class="text-[10px] text-emerald-200/65 text-center leading-relaxed">
-            Nessun debito e nessuna ricarica. Il primo mazziere è estratto a caso. All-in: la puntata scende al saldo inferiore con rimborso dell'eccesso.
+            Fiches puramente virtuali (nessun denaro reale, 18+ · solo intrattenimento). Nessun debito e nessuna ricarica. Il primo mazziere è estratto a caso. All-in: la puntata scende al saldo inferiore con rimborso dell'eccesso.
           </p>
         </div>
 
@@ -1821,6 +1832,14 @@
             <div>
               <p class="font-bold text-amber-200">Poverello & Ricchezza</p>
               <p class="mt-0.5">Attivi di default (disattivabili in lobby): con 0 figure (<em>Poverello</em>) o 4 Re (<em>Ricchezza</em>, off a 6 gioc.) la Stoppata non si gioca e ogni altro giocatore versa la <strong>misera</strong> al titolare.</p>
+            </div>
+            <div class="rounded-xl border border-amber-400/30 bg-black/30 p-3">
+              <p class="font-bold text-amber-300">Avviso 18+ · Fiches virtuali & Gioco responsabile</p>
+              <p class="mt-1 text-[11px] text-emerald-100/85">
+                Questa applicazione è destinata esclusivamente all'intrattenimento (consigliato 18+).
+                Tutte le puntate avvengono con <strong>fiches virtuali</strong> prive di qualsiasi valore monetario: non si gioca con soldi reali e non sono previsti premi o vincite in denaro.
+                Il gioco d'azzardo reale può creare dipendenza: gioca sempre responsabilmente.
+              </p>
             </div>
           </div>
         </div>

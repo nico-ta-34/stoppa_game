@@ -1,7 +1,7 @@
 {
   "name": "La Stoppa",
   "short_name": "La Stoppa",
-  "description": "Gioco di carte italiano a turni multiplayer (PWA + Firebase)",
+  "description": "Gioco di carte italiano a turni multiplayer solo con fiches virtuali, nessun denaro reale (18+)",
   "display": "standalone",
   "start_url": "./index.html",
   "scope": "./",
