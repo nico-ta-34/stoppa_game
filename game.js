@@ -164,6 +164,7 @@
       durationMode: 'rounds',
       totalRounds: 2,
       totalHands: 1,
+      turnTimerSeconds: 60,
       variants: {
         poverello: true,
         ricchezza: true,
@@ -351,6 +352,7 @@
       stoppata: null,
       lastResolution: null,
       awaitingContinue: false,
+      turnStartedAtMs: null,
       handSummary: null,
       log: []
     };
@@ -510,6 +512,7 @@
       turnIndex: 0,
       participants: participants
     };
+    match.turnStartedAtMs = Date.now();
     advanceAutoFoldsIfNeeded(room);
   }
 
@@ -769,6 +772,7 @@
       const part = b.participants[pid];
       if (!part.folded && (!part.hasActed || part.contributed < b.currentBet)) {
         b.turnIndex = idx;
+        match.turnStartedAtMs = Date.now();
         break;
       }
     }
@@ -892,6 +896,7 @@
       entries: entries
     };
     match.awaitingContinue = true;
+    match.turnStartedAtMs = null;
   }
 
   /* ---- Avanzamento dopo risoluzione Punto Piccolo / Punto Grosso ---- */
@@ -1058,6 +1063,7 @@
       initialRanks: allRanks,
       exhaustedRanks: []
     };
+    match.turnStartedAtMs = Date.now();
 
     const maxRank = allRanks[allRanks.length - 1];
     const kingNote = maxRank < 10 ? ` Carta massima attiva: ${RANK_LABELS[maxRank]}.` : '';
@@ -1201,6 +1207,7 @@
       s.turnPassCount += 1;
       const nextIdx = (s.turnIndex + 1) % match.activeOrder.length;
       s.turnIndex = nextIdx;
+      match.turnStartedAtMs = Date.now();
       addLog(room, `${player.name} passa il turno.`, 'muted');
       return room;
     }
@@ -1326,6 +1333,7 @@
       }
     }
 
+    match.turnStartedAtMs = Date.now();
     return room;
   }
 
@@ -1334,6 +1342,7 @@
     match.handSummary = summary;
     room.status = 'hand_summary';
     match.awaitingContinue = false;
+    match.turnStartedAtMs = null;
     // Aggiorna delta finali della mano per ogni giocatore attivo
     summary.netDeltas = {};
     for (const p of room.players) {
@@ -1452,6 +1461,7 @@
     if (room.match) {
       room.match.awaitingContinue = false;
       room.match.lastResolution = null;
+      room.match.turnStartedAtMs = null;
       addLog(room, 'Partita interrotta dall\'host.', 'gold');
     }
     return room;
@@ -1503,6 +1513,38 @@
       room.hostId = otherHumans[0].id;
     }
     return { removed: false, transferredHostId: room.hostId, remainingHumans: otherHumans.length };
+  }
+
+  function applyTurnTimeout(room, playerId) {
+    if (!room || room.status !== 'playing' || !room.match || room.match.awaitingContinue) {
+      return false;
+    }
+    if (getCurrentTurnPlayerId(room) !== playerId) return false;
+    const player = getPlayerById(room, playerId);
+    if (!player || player.isBot) return false;
+
+    if (room.match.phase === 'punto_piccolo' || room.match.phase === 'punto_grosso') {
+      const legal = getLegalBetActions(room, playerId);
+      if (!legal) return false;
+      const actionType = legal.canCheck ? 'check' : 'fold';
+      addLog(
+        room,
+        `⏱ Tempo scaduto per ${player.name}: ${actionType === 'check' ? 'Passo automatico' : 'Lascia automatico'}.`,
+        'warn'
+      );
+      applyBetAction(room, playerId, { type: actionType });
+      return room;
+    }
+
+    if (room.match.phase === 'stoppata') {
+      const action = decideBotAction(room, playerId);
+      if (!action) return false;
+      addLog(room, `⏱ Tempo scaduto per ${player.name}: mossa automatica.`, 'warn');
+      applyStoppataAction(room, playerId, action);
+      return room;
+    }
+
+    return false;
   }
 
   /* ---- IA Bot ---- */
@@ -1660,6 +1702,7 @@
     resetToLobby,
     endMatchEarly,
     leavePlayerDuringMatch,
+    applyTurnTimeout,
     decideBotAction,
     getStandings,
     getPlayerById,

@@ -36,7 +36,12 @@
     activeModal: null, // null | 'rules' | 'standings'
     toastTimer: null,
     botTimer: null,
-    botTimerKey: ''
+    botTimerKey: '',
+    turnTimerInterval: null,
+    turnTimerKey: '',
+    turnTimerDeadlineMs: 0,
+    turnTimerDurationMs: 0,
+    turnTimerTriggeredKey: ''
   };
 
   /* ---- Helper sicurezza e rendering ---- */
@@ -172,6 +177,166 @@
     }, delay);
   }
 
+  /* ---- Timer di turno sincronizzato ---- */
+  function getTurnTimerSeconds(room) {
+    if (!room || !room.settings || room.settings.turnTimerSeconds == null) return 60;
+    const val = Math.floor(Number(room.settings.turnTimerSeconds));
+    if (!Number.isFinite(val) || val <= 0) return 0;
+    return val;
+  }
+
+  function clearTurnTimer() {
+    if (state.turnTimerInterval) {
+      clearInterval(state.turnTimerInterval);
+      state.turnTimerInterval = null;
+    }
+    state.turnTimerKey = '';
+    state.turnTimerDeadlineMs = 0;
+    state.turnTimerDurationMs = 0;
+    state.turnTimerTriggeredKey = '';
+  }
+
+  function updateTurnTimerUI() {
+    const pill = document.getElementById('turn-timer-pill');
+    const txt = document.getElementById('turn-timer-text');
+    const bar = document.getElementById('turn-timer-bar');
+    if (!pill && !txt && !bar) return;
+
+    const remainingMs = Math.max(0, state.turnTimerDeadlineMs - Date.now());
+    const remainingSec = Math.ceil(remainingMs / 1000);
+    const pct = state.turnTimerDurationMs > 0
+      ? Math.max(0, Math.min(100, (remainingMs / state.turnTimerDurationMs) * 100))
+      : 0;
+
+    if (txt) {
+      txt.textContent = remainingMs <= 0 ? '⏱ 0s' : `⏱ ${remainingSec}s`;
+    }
+    if (bar) {
+      bar.style.width = `${pct}%`;
+      bar.className = 'h-full transition-[width] duration-200 ease-linear ' + (
+        remainingSec <= 10 ? 'bg-red-400' : remainingSec <= 20 ? 'bg-amber-400' : 'bg-emerald-400'
+      );
+    }
+    if (pill) {
+      const tone = remainingSec <= 10
+        ? 'border-red-400/70 bg-red-950/75 text-red-200 animate-pulse'
+        : remainingSec <= 20
+          ? 'border-amber-400/60 bg-amber-950/60 text-amber-200'
+          : 'border-emerald-400/40 bg-black/35 text-emerald-100';
+      pill.className = `inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-black tabular-nums ${tone}`;
+    }
+  }
+
+  function tickTurnTimer() {
+    const room = state.room;
+    if (!room || room.status !== 'playing' || !room.match || room.match.awaitingContinue) {
+      clearTurnTimer();
+      return;
+    }
+    const secs = getTurnTimerSeconds(room);
+    const turnPid = Game.getCurrentTurnPlayerId(room);
+    const turnPlayer = turnPid ? Game.getPlayerById(room, turnPid) : null;
+    if (!secs || !turnPid || !turnPlayer || turnPlayer.isBot) {
+      clearTurnTimer();
+      return;
+    }
+
+    updateTurnTimerUI();
+
+    const diffMs = state.turnTimerDeadlineMs - Date.now();
+    let graceMs = -4000; // non-host fallback (+4s)
+    if (turnPid === state.localPlayerId) {
+      graceMs = 0; // active player triggers immediately at 0s
+    } else if (isHost()) {
+      graceMs = -2000; // host fallback (+2s)
+    }
+
+    if (diffMs <= graceMs && state.turnTimerTriggeredKey !== state.turnTimerKey) {
+      state.turnTimerTriggeredKey = state.turnTimerKey;
+      const expectedVersion = room.version;
+      const targetPid = turnPid;
+      Sync.mutateRoom(state.roomCode, (cur) => {
+        if (cur.status !== 'playing' || !cur.match || cur.match.awaitingContinue) return false;
+        if (cur.version !== expectedVersion) return false;
+        if (Game.getCurrentTurnPlayerId(cur) !== targetPid) return false;
+        const res = Game.applyTurnTimeout(cur, targetPid);
+        return res || false;
+      }).catch((err) => {
+        console.warn('[Timer] Errore timeout mossa:', err);
+      });
+    }
+  }
+
+  function syncTurnTimer() {
+    const room = state.room;
+    if (!room || room.status !== 'playing' || !room.match || room.match.awaitingContinue) {
+      clearTurnTimer();
+      return;
+    }
+    const secs = getTurnTimerSeconds(room);
+    const turnPid = Game.getCurrentTurnPlayerId(room);
+    const turnPlayer = turnPid ? Game.getPlayerById(room, turnPid) : null;
+    if (!secs || !turnPid || !turnPlayer || turnPlayer.isBot) {
+      clearTurnTimer();
+      return;
+    }
+
+    const key = `${room.roomCode}:${room.version}:${turnPid}`;
+    if (state.turnTimerKey !== key) {
+      const durationMs = secs * 1000;
+      const startedAt = Number(room.match.turnStartedAtMs || 0);
+      const elapsedFromDoc = startedAt > 0 ? Math.max(0, Date.now() - startedAt) : 0;
+      // Assorbe piccoli scarti di orologio sui turni appena ricevuti; riallinea se si rientra a metà turno
+      const remainingMs = elapsedFromDoc > 3000
+        ? Math.max(0, durationMs - elapsedFromDoc)
+        : durationMs;
+      state.turnTimerKey = key;
+      state.turnTimerDurationMs = durationMs;
+      state.turnTimerDeadlineMs = Date.now() + remainingMs;
+      state.turnTimerTriggeredKey = '';
+    }
+
+    if (!state.turnTimerInterval) {
+      state.turnTimerInterval = setInterval(tickTurnTimer, 250);
+    }
+    updateTurnTimerUI();
+  }
+
+  function renderTurnTimerHTML() {
+    const room = state.room;
+    if (!room || room.status !== 'playing' || !room.match || room.match.awaitingContinue) return '';
+    const secs = getTurnTimerSeconds(room);
+    if (!secs) return '';
+    const turnPid = Game.getCurrentTurnPlayerId(room);
+    const turnPlayer = turnPid ? Game.getPlayerById(room, turnPid) : null;
+    if (!turnPid || !turnPlayer || turnPlayer.isBot) return '';
+
+    const key = `${room.roomCode}:${room.version}:${turnPid}`;
+    const durationMs = secs * 1000;
+    const remainingMs = state.turnTimerKey === key
+      ? Math.max(0, state.turnTimerDeadlineMs - Date.now())
+      : durationMs;
+    const remainingSec = Math.ceil(remainingMs / 1000);
+    const pct = Math.max(0, Math.min(100, (remainingMs / durationMs) * 100));
+    const pillTone = remainingSec <= 10
+      ? 'border-red-400/70 bg-red-950/75 text-red-200 animate-pulse'
+      : remainingSec <= 20
+        ? 'border-amber-400/60 bg-amber-950/60 text-amber-200'
+        : 'border-emerald-400/40 bg-black/35 text-emerald-100';
+    const barColor = remainingSec <= 10 ? 'bg-red-400' : remainingSec <= 20 ? 'bg-amber-400' : 'bg-emerald-400';
+
+    return `
+      <div class="mx-auto flex w-full max-w-[220px] flex-col items-center gap-1 pt-0.5">
+        <span id="turn-timer-pill" class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-black tabular-nums ${pillTone}">
+          <span id="turn-timer-text">⏱ ${remainingSec}s</span>
+        </span>
+        <div class="h-1.5 w-full overflow-hidden rounded-full bg-black/45 border border-white/10">
+          <div id="turn-timer-bar" class="h-full transition-[width] duration-200 ease-linear ${barColor}" style="width: ${pct}%"></div>
+        </div>
+      </div>
+    `;
+  }
+
   /* ---- Azioni Stanza ---- */
   function attachRoomListener(code) {
     Sync.subscribeRoom(
@@ -197,6 +362,7 @@
         }
         render();
         scheduleBotTurnIfNeeded();
+        syncTurnTimer();
       },
       (err) => {
         showToast(err.message || 'Errore connessione stanza', 'error');
@@ -268,6 +434,7 @@
 
   function handleLeaveRoom() {
     clearBotTimer();
+    clearTurnTimer();
     Sync.unsubscribeRoom();
     Sync.saveRoomCode('');
     Sync.updateUrlRoomParam('');
@@ -763,6 +930,7 @@
     const canStart = host && n >= 3 && n <= 6 && potCheck.valid;
     const durationMode = s.durationMode || 'rounds';
     const totalHands = Math.max(1, Math.floor(Number(s.totalHands) || 1));
+    const turnTimerSec = getTurnTimerSeconds(room);
     const vars = s.variants || {};
 
     const variantRows = [
@@ -923,6 +1091,22 @@
             `}
           </div>
 
+          <!-- Timer per mossa -->
+          <div class="space-y-1.5">
+            <label class="block text-[11px] font-bold text-emerald-100/90">Timer per mossa</label>
+            <div class="grid grid-cols-4 gap-2">
+              ${[0, 30, 60, 90].map((sec) => `
+                <button type="button" data-set-turn-timer="${sec}" ${host ? '' : 'disabled'}
+                  class="rounded-xl border py-2 text-xs font-extrabold transition ${turnTimerSec === sec ? 'border-amber-300 bg-amber-400/20 text-amber-200' : 'border-white/10 bg-black/25 text-emerald-100/80'} disabled:opacity-60">
+                  ${sec === 0 ? 'Off' : sec + 's'}
+                </button>
+              `).join('')}
+            </div>
+            ${turnTimerSec > 0 ? `
+              <p class="text-[10px] text-emerald-200/70 text-center">Allo scadere: Passo/Lascia nelle puntate, mossa automatica nella Stoppata.</p>
+            ` : ''}
+          </div>
+
           <!-- Chiusura Stoppata (FISSA) -->
           <div class="rounded-2xl border border-emerald-400/25 bg-emerald-950/60 px-3 py-2.5 flex items-start gap-2.5">
             <i data-lucide="lock" class="mt-0.5 h-4 w-4 shrink-0 text-amber-300"></i>
@@ -1071,6 +1255,14 @@
           updateLobbySettings((cur) => {
             cur.settings.durationMode = 'hands';
             cur.settings.totalHands = h;
+          });
+        });
+      });
+      document.querySelectorAll('[data-set-turn-timer]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const sec = Number(btn.getAttribute('data-set-turn-timer'));
+          updateLobbySettings((cur) => {
+            cur.settings.turnTimerSeconds = sec;
           });
         });
       });
@@ -1250,6 +1442,7 @@
             ${turnPid === state.localPlayerId ? '★ È il tuo turno!' : 'Turno di ' + esc(turnName)}
           </p>
         ` : ''}
+        ${renderTurnTimerHTML()}
       </div>
     `;
   }
@@ -1307,6 +1500,7 @@
             ${turnPid === state.localPlayerId ? '★ Tocca a te calare!' : 'Sta giocando ' + esc(turnName)}
           </p>
         ` : ''}
+        ${renderTurnTimerHTML()}
       </div>
     `;
   }
@@ -1938,7 +2132,10 @@
         state.roomCode &&
         !(state.room && state.room.isLocal)
       ) {
-        Sync.refreshRoom(state.roomCode).then(() => scheduleBotTurnIfNeeded());
+        Sync.refreshRoom(state.roomCode).then(() => {
+          scheduleBotTurnIfNeeded();
+          syncTurnTimer();
+        });
       }
     });
 
@@ -1948,7 +2145,10 @@
         state.roomCode &&
         !(state.room && state.room.isLocal)
       ) {
-        Sync.refreshRoom(state.roomCode, { force: true }).then(() => scheduleBotTurnIfNeeded());
+        Sync.refreshRoom(state.roomCode, { force: true }).then(() => {
+          scheduleBotTurnIfNeeded();
+          syncTurnTimer();
+        });
       }
     });
 
