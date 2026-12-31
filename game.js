@@ -59,6 +59,7 @@
 
   const MAX_LOG_ENTRIES = 40;
   const MIN_MISERA = 2;
+  const MIN_STARTING_CHIPS_MULTIPLIER = 10;
 
   function clone(obj) {
     return JSON.parse(JSON.stringify(obj));
@@ -306,7 +307,8 @@
     }
     const rand = rng || Math.random;
     const m = Math.max(MIN_MISERA, Math.floor(Number(room.settings.misera) || 10));
-    const startChips = Math.max(m, Math.floor(Number(room.settings.startingChips) || 100));
+    const minStartChips = m * MIN_STARTING_CHIPS_MULTIPLIER;
+    const startChips = Math.max(minStartChips, Math.floor(Number(room.settings.startingChips) || minStartChips));
     room.settings.misera = m;
     room.settings.startingChips = startChips;
 
@@ -342,6 +344,7 @@
       deals: [],
       deck: [],
       removedCards: [],
+      coveredCards: [],
       smallPotValue: room.settings.smallPotValue,
       bigPotValue: room.settings.bigPotValue,
       smallPotsRemaining: 0,
@@ -418,6 +421,7 @@
     room.match.deals = cfg.deals.slice();
     room.match.deck = built.deck;
     room.match.removedCards = built.removedCards;
+    room.match.coveredCards = [];
     room.match.smallPotValue = smallPotVal;
     room.match.bigPotValue = bigPotVal;
     room.match.smallPotsRemaining = cfg.deals.length;
@@ -446,9 +450,12 @@
     const removedNote = built.removedCards.length > 0
       ? ` (${built.removedCards.length === 1 ? 'rimosso ' + formatCard(built.removedCards[0]) : 'rimossi tutti e 4 i Re'})`
       : '';
+    const adaptNote = (!isFirstHand && n < room.players.length)
+      ? ` Mazzo adattato a ${n} gioc. (${cfg.deckSize} carte, giri ${cfg.deals.join('-')}).`
+      : '';
     addLog(
       room,
-      `Giro ${room.match.roundNumber}/${room.settings.totalRounds} · Mano ${room.match.handNumber}: misera ${m} pagata${removedNote}. Mazziere: ${getPlayerName(room, room.match.dealerId)}.`,
+      `Giro ${room.match.roundNumber}/${room.settings.totalRounds} · Mano ${room.match.handNumber}: misera ${m} pagata${removedNote}.${adaptNote} Mazziere: ${getPlayerName(room, room.match.dealerId)}.`,
       'info'
     );
 
@@ -868,7 +875,8 @@
 
     let reasonText = '';
     if (reason === 'all_check_dealer') {
-      reasonText = `Tutti hanno passato: il mazziere ${getPlayerName(room, winnerId)} incassa ${totalWon} senza mostrare le carte.`;
+      const roleLabel = winnerId === match.dealerId ? 'il mazziere' : 'l\'ultimo di mano';
+      reasonText = `Tutti hanno passato: ${roleLabel} ${getPlayerName(room, winnerId)} incassa ${totalWon} senza mostrare le carte.`;
     } else if (reason === 'last_standing') {
       reasonText = `${getPlayerName(room, winnerId)} resta l'unico in gioco e incassa ${totalWon}.`;
     } else {
@@ -883,6 +891,11 @@
 
     addLog(room, reasonText, 'gold');
 
+    const bustedIds = match.activeOrder.filter((pid) => {
+      const p = getPlayerById(room, pid);
+      return p && p.chips <= 0;
+    });
+
     match.lastResolution = {
       potType: b.potType,
       label: label,
@@ -893,10 +906,38 @@
       basePot: b.basePot,
       betPot: b.betPot,
       totalWon: totalWon,
-      entries: entries
+      entries: entries,
+      bustedIds: bustedIds
     };
     match.awaitingContinue = true;
     match.turnStartedAtMs = null;
+  }
+
+  /* ---- Eliminazione immediata a 0 fiches durante la mano (carte coperte) ---- */
+  function eliminateZeroChipPlayersMidHand(room) {
+    const match = room.match;
+    if (!match) return [];
+    if (!Array.isArray(match.coveredCards)) match.coveredCards = [];
+    const eliminated = [];
+    for (const pid of match.activeOrder.slice()) {
+      const p = getPlayerById(room, pid);
+      if (!p || p.chips > 0) continue;
+      p.eliminated = true;
+      const held = match.hands[pid] || [];
+      if (held.length > 0) {
+        match.coveredCards = match.coveredCards.concat(held);
+      }
+      match.hands[pid] = [];
+      match.currentBatch[pid] = [];
+      match.activeOrder = match.activeOrder.filter((id) => id !== pid);
+      eliminated.push(pid);
+      addLog(
+        room,
+        `${p.name} è rimasto a 0 fiches ed è eliminato: le sue carte vengono coperte.`,
+        'warn'
+      );
+    }
+    return eliminated;
   }
 
   /* ---- Avanzamento dopo risoluzione Punto Piccolo / Punto Grosso ---- */
@@ -907,6 +948,32 @@
     match.awaitingContinue = false;
     const prevPhase = match.phase;
     match.lastResolution = null;
+
+    eliminateZeroChipPlayersMidHand(room);
+
+    // Se resta 1 solo giocatore con fiches -> incassa i piatti base residui e la partita termina
+    if (match.activeOrder.length === 1) {
+      const soleId = match.activeOrder[0];
+      const remainingPot =
+        (match.smallPotsRemaining * match.smallPotValue) +
+        (match.bigPotRemaining * match.bigPotValue);
+      if (remainingPot > 0) {
+        creditChips(room, soleId, remainingPot);
+      }
+      match.smallPotsRemaining = 0;
+      match.bigPotRemaining = 0;
+      match.betting = null;
+      match.stoppata = null;
+      match.turnStartedAtMs = null;
+      room.status = 'finished';
+      room.finishReason = 'last_player_standing';
+      addLog(
+        room,
+        `Resta solo ${getPlayerName(room, soleId)} con fiches: vince la mano${remainingPot > 0 ? ' (+' + remainingPot + ' dai piatti residui)' : ''} e la partita termina automaticamente!`,
+        'gold'
+      );
+      return room;
+    }
 
     if (prevPhase === 'punto_piccolo') {
       if (match.iteration + 1 < match.deals.length) {
@@ -929,7 +996,7 @@
     const match = room.match;
     const vars = room.settings.variants || {};
     const order = match.activeOrder;
-    const isSix = order.length === 6;
+    const isSix = Boolean((match.removedCards && match.removedCards.length === 4) || order.length === 6);
 
     const countRank = (cards, rank) => cards.filter((c) => c.rank === rank).length;
     const countFigures = (cards) => cards.filter((c) => c.rank >= 8).length;
@@ -994,27 +1061,40 @@
       const rows = [];
       let totalCollected = 0;
 
+      let winnerStakeCap = 0;
+      let winnerCapped = false;
+
       if (special.paysMisera) {
         const fee = room.settings.misera;
+        const winnerPlayer = getPlayerById(room, special.winnerId);
+        winnerStakeCap = winnerPlayer ? winnerPlayer.chips : fee;
+        const effectiveFee = Math.min(fee, winnerStakeCap);
+        winnerCapped = effectiveFee < fee;
         for (const pid of match.activeOrder) {
           const p = getPlayerById(room, pid);
           if (pid === special.winnerId) continue;
-          const paid = debitChips(room, pid, fee);
+          const paid = debitChips(room, pid, effectiveFee);
           totalCollected += paid;
           rows.push({
             playerId: pid,
             name: p.name,
             remainingCards: (match.hands[pid] || []).length,
             pairs: 0,
-            owed: fee,
+            rawOwed: fee,
+            owed: effectiveFee,
             paid: paid,
-            capped: paid < fee,
+            capped: paid < effectiveFee,
+            winnerCapped: winnerCapped,
+            winnerStakeCap: winnerStakeCap,
             strusht: false,
             hand: (match.hands[pid] || []).slice()
           });
         }
         creditChips(room, special.winnerId, totalCollected);
-        addLog(room, `${special.title} di ${winnerName}! Ogni altro giocatore versa la misera (${fee}). Totale incassato: ${totalCollected}.`, 'gold');
+        const capNote = winnerCapped
+          ? ` (tetto All-in vincitore: max ${winnerStakeCap} a giocatore)`
+          : '';
+        addLog(room, `${special.title} di ${winnerName}! Ogni altro giocatore versa la misera (${fee})${capNote}. Totale incassato: ${totalCollected}.`, 'gold');
       } else {
         for (const pid of match.activeOrder) {
           const p = getPlayerById(room, pid);
@@ -1023,9 +1103,12 @@
             name: p.name,
             remainingCards: (match.hands[pid] || []).length,
             pairs: 0,
+            rawOwed: 0,
             owed: 0,
             paid: 0,
             capped: false,
+            winnerCapped: false,
+            winnerStakeCap: 0,
             strusht: false,
             hand: (match.hands[pid] || []).slice()
           });
@@ -1037,7 +1120,7 @@
         outcomeType: special.type,
         title: special.title,
         subtitle: special.paysMisera
-          ? `${winnerName} riceve la misera (${room.settings.misera}) da ogni altro giocatore (fino al saldo disponibile).`
+          ? `${winnerName} riceve la misera (${room.settings.misera}) da ogni altro giocatore (fino al saldo disponibile).${winnerCapped ? ` Tetto All-in attivo: avendo ${winnerStakeCap} fiches, ${winnerName} incassa al massimo ${winnerStakeCap} da ciascun avversario.` : ''}`
           : `Dichiarata da ${winnerName}: la Stoppata non viene giocata.`,
         winnerId: special.winnerId,
         winnerName: winnerName,
@@ -1110,7 +1193,7 @@
     if (!s || match.phase !== 'stoppata') return null;
 
     const hand = match.hands[playerId] || [];
-    const isSix = match.activeOrder.length === 6;
+    const isSix = Boolean((match.removedCards && match.removedCards.length === 4) || match.activeOrder.length === 6);
     const vars = room.settings.variants || {};
     const remainingRanks = getRemainingRanksInHands(room);
 
@@ -1260,6 +1343,8 @@
     if ((match.hands[playerId] || []).length === 0) {
       const stoppataDiMano = (s.turnPassCount === 0 && playerId === match.activeOrder[0]);
       const fee = room.settings.misera;
+      const winnerStakeCap = player.chips;
+      let anyWinnerCapped = false;
       const rows = [];
       let totalCollected = 0;
 
@@ -1269,8 +1354,11 @@
         const remHand = match.hands[pid] || [];
         const remCount = remHand.length;
         const pairs = Math.floor(remCount / 2);
-        const owed = pairs * fee;
-        const paid = debitChips(room, pid, owed);
+        const rawOwed = pairs * fee;
+        const effectiveOwed = Math.min(rawOwed, winnerStakeCap);
+        const winnerCapped = effectiveOwed < rawOwed;
+        if (winnerCapped) anyWinnerCapped = true;
+        const paid = debitChips(room, pid, effectiveOwed);
         const strusht = remCount % 2 === 1;
         totalCollected += paid;
         rows.push({
@@ -1278,9 +1366,12 @@
           name: p.name,
           remainingCards: remCount,
           pairs: pairs,
-          owed: owed,
+          rawOwed: rawOwed,
+          owed: effectiveOwed,
           paid: paid,
-          capped: paid < owed,
+          capped: paid < effectiveOwed,
+          winnerCapped: winnerCapped,
+          winnerStakeCap: winnerStakeCap,
           strusht: strusht,
           hand: remHand.slice()
         });
@@ -1288,16 +1379,19 @@
       creditChips(room, playerId, totalCollected);
 
       const title = stoppataDiMano ? 'Stoppata di Mano!' : 'Stoppata!';
+      const capLogNote = anyWinnerCapped
+        ? ` (tetto All-in vincitore: max ${winnerStakeCap} a giocatore)`
+        : '';
       addLog(
         room,
-        `${player.name} fa ${title} e incassa ${totalCollected} (1 misera ogni coppia di carte).`,
+        `${player.name} fa ${title} e incassa ${totalCollected} (1 misera ogni coppia di carte)${capLogNote}.`,
         'gold'
       );
 
       finalizeHandSummary(room, {
         outcomeType: stoppataDiMano ? 'stoppata_di_mano' : 'stoppata',
         title: title,
-        subtitle: `${player.name} ha terminato tutte le carte${stoppataDiMano ? ' al primo turno (Stoppa filante!)' : ''}! Pagamento: 1 misera (${fee}) ogni coppia di carte rimaste.`,
+        subtitle: `${player.name} ha terminato tutte le carte${stoppataDiMano ? ' al primo turno (Stoppa filante!)' : ''}! Pagamento: 1 misera (${fee}) ogni coppia di carte rimaste.${anyWinnerCapped ? ` Tetto All-in attivo: avendo ${winnerStakeCap} fiches, ${player.name} incassa al massimo ${winnerStakeCap} da ciascun avversario.` : ''}`,
         winnerId: playerId,
         winnerName: player.name,
         winnerHand: [],
@@ -1442,14 +1536,39 @@
     return room;
   }
 
+  function isBotReplacedPlayer(player) {
+    return Boolean(player && (player.botReplaced || player.abandoned || player.disconnected));
+  }
+
   function resetToLobby(room) {
     room.status = 'lobby';
     room.match = null;
     room.finishReason = null;
+    // Rimuove eventuali giocatori abbandonati/disconnessi che non sono rientrati prima della fine partita
+    room.players = (room.players || []).filter((p) => !isBotReplacedPlayer(p));
     const startChips = room.settings.startingChips || 100;
-    for (const p of room.players) {
+    room.players.forEach((p, idx) => {
+      p.seatIndex = idx;
       p.chips = startChips;
       p.eliminated = false;
+    });
+    const hostStillPresent = room.players.some((p) => p.id === room.hostId && !p.isBot);
+    if (!hostStillPresent) {
+      const firstHuman = room.players.find((p) => !p.isBot);
+      if (firstHuman) room.hostId = firstHuman.id;
+    }
+    if (room.players.length >= 3) {
+      const check = validatePotSplit(
+        room.settings.misera,
+        room.players.length,
+        room.settings.smallPotValue,
+        room.settings.bigPotValue
+      );
+      if (!check.valid) {
+        const split = computeDefaultPotSplit(room.settings.misera, room.players.length);
+        room.settings.smallPotValue = split.smallPotValue;
+        room.settings.bigPotValue = split.bigPotValue;
+      }
     }
     return room;
   }
@@ -1465,6 +1584,102 @@
       addLog(room, 'Partita interrotta dall\'host.', 'gold');
     }
     return room;
+  }
+
+  function replacePlayerWithBot(room, playerId, reason, preferredNewHostId) {
+    if (!room) return { replaced: false, transferredHostId: null, remainingHumans: 0 };
+    if (room.status !== 'playing' && room.status !== 'hand_summary') {
+      return { replaced: false, transferredHostId: room.hostId, remainingHumans: 0 };
+    }
+    const player = getPlayerById(room, playerId);
+    if (!player || player.isBot) {
+      const remaining = (room.players || []).filter((p) => !p.isBot).length;
+      return { replaced: false, transferredHostId: room.hostId, remainingHumans: remaining };
+    }
+
+    const otherHumans = room.players.filter((p) => !p.isBot && p.id !== playerId);
+    const cleanBaseName = (player.originalName || player.name || 'Giocatore').replace(/ \(Bot\)$/, '');
+    const replaceReason = reason === 'disconnected' ? 'disconnected' : 'abandoned';
+
+    // Mantiene player.id invariato per preservare tutte le mappe di room.match
+    player.originalName = cleanBaseName;
+    player.isBot = true;
+    player.botReplaced = true;
+    player.abandoned = replaceReason === 'abandoned';
+    player.disconnected = replaceReason === 'disconnected';
+    player.name = cleanBaseName + ' (Bot)';
+
+    const actionPhrase = replaceReason === 'disconnected'
+      ? 'si è disconnesso'
+      : 'ha abbandonato';
+
+    let newHost = null;
+    if (room.hostId === playerId && otherHumans.length > 0) {
+      newHost = otherHumans.find((p) => p.id === preferredNewHostId) || otherHumans[0];
+      room.hostId = newHost.id;
+    }
+
+    if (newHost) {
+      addLog(
+        room,
+        `${cleanBaseName} ${actionPhrase}: subentra un Bot finché non rientra. Nuovo host: ${newHost.name}.`,
+        'warn'
+      );
+    } else {
+      addLog(
+        room,
+        `${cleanBaseName} ${actionPhrase}: subentra un Bot finché non rientra.`,
+        'warn'
+      );
+    }
+
+    return { replaced: true, transferredHostId: room.hostId, remainingHumans: otherHumans.length };
+  }
+
+  function reclaimBotReplacedPlayer(room, playerId, fallbackName) {
+    if (!room) return { reclaimed: false, becameHost: false };
+    const player = getPlayerById(room, playerId);
+    if (!player || !isBotReplacedPlayer(player)) {
+      return { reclaimed: false, becameHost: false };
+    }
+
+    const restoredName = (
+      player.originalName ||
+      fallbackName ||
+      (player.name || 'Giocatore').replace(/ \(Bot\)$/, '')
+    ).trim() || 'Giocatore';
+
+    player.isBot = false;
+    player.botReplaced = false;
+    player.abandoned = false;
+    player.disconnected = false;
+    player.name = restoredName;
+
+    let becameHost = false;
+    const currentHost = getPlayerById(room, room.hostId);
+    if (!currentHost || currentHost.isBot) {
+      room.hostId = playerId;
+      becameHost = true;
+    }
+
+    if (
+      room.status === 'playing' &&
+      room.match &&
+      !room.match.awaitingContinue &&
+      getCurrentTurnPlayerId(room) === playerId
+    ) {
+      room.match.turnStartedAtMs = Date.now();
+    }
+
+    if (room.match && (room.status === 'playing' || room.status === 'hand_summary')) {
+      addLog(
+        room,
+        `${restoredName} è rientrato in partita e riprende il controllo dal Bot!${becameHost ? ' Torna Host.' : ''}`,
+        'gold'
+      );
+    }
+
+    return { reclaimed: true, becameHost: becameHost };
   }
 
   function leavePlayerDuringMatch(room, playerId) {
@@ -1489,24 +1704,8 @@
     }
 
     if (room.status === 'playing' || room.status === 'hand_summary') {
-      // Mantiene player.id invariato per preservare tutte le mappe di room.match
-      player.originalName = player.originalName || player.name;
-      player.isBot = true;
-      player.abandoned = true;
-      if (!player.name.endsWith(' (Bot)')) {
-        player.name = player.originalName + ' (Bot)';
-      }
-      if (room.hostId === playerId && otherHumans.length > 0) {
-        room.hostId = otherHumans[0].id;
-        addLog(
-          room,
-          `${player.originalName} ha abbandonato: subentra un Bot. Nuovo host: ${otherHumans[0].name}.`,
-          'warn'
-        );
-      } else {
-        addLog(room, `${player.originalName} ha abbandonato: subentra un Bot.`, 'warn');
-      }
-      return { removed: false, transferredHostId: room.hostId, remainingHumans: otherHumans.length };
+      const res = replacePlayerWithBot(room, playerId, 'abandoned');
+      return { removed: false, transferredHostId: res.transferredHostId, remainingHumans: res.remainingHumans };
     }
 
     if (room.hostId === playerId && otherHumans.length > 0) {
@@ -1679,6 +1878,7 @@
     PRIMIERA_POINTS,
     DEAL_CONFIG,
     MIN_MISERA,
+    MIN_STARTING_CHIPS_MULTIPLIER,
     computeDefaultPotSplit,
     validatePotSplit,
     createDefaultSettings,
@@ -1699,8 +1899,11 @@
     getLegalStoppataMoves,
     applyStoppataAction,
     advanceFromHandSummary,
+    isBotReplacedPlayer,
     resetToLobby,
     endMatchEarly,
+    replacePlayerWithBot,
+    reclaimBotReplacedPlayer,
     leavePlayerDuringMatch,
     applyTurnTimeout,
     decideBotAction,

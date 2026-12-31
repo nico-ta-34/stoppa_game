@@ -14,6 +14,9 @@
   const toastRoot = document.getElementById('toast-root');
 
   const BOT_NAMES = ['Beppe', 'Carla', 'Gino', 'Marta', 'Nino', 'Lina'];
+  const HEARTBEAT_INTERVAL_MS = 10000;
+  const PRESENCE_CHECK_INTERVAL_MS = 3000;
+  const DISCONNECT_TIMEOUT_MS = 25000;
 
   const state = {
     view: 'home', // 'home' | 'room'
@@ -41,7 +44,14 @@
     turnTimerKey: '',
     turnTimerDeadlineMs: 0,
     turnTimerDurationMs: 0,
-    turnTimerTriggeredKey: ''
+    turnTimerTriggeredKey: '',
+    heartbeatInterval: null,
+    presenceCheckInterval: null,
+    presenceRoomCode: '',
+    peerPresenceSeenAt: {},
+    peerPresenceLastVal: {},
+    disconnectInFlight: {},
+    isReclaimingControl: false
   };
 
   /* ---- Helper sicurezza e rendering ---- */
@@ -151,11 +161,13 @@
     state.botTimerKey = key;
 
     const delay = room.match.phase === 'stoppata' ? 450 : 600;
+    const isTemporaryBot = Game.isBotReplacedPlayer(turnPlayer);
     state.botTimer = setTimeout(async () => {
       state.botTimer = null;
       state.botTimerKey = '';
       if (!state.room || !isHost()) return;
       try {
+        const mutateOpts = isTemporaryBot ? undefined : { fast: true, baseState: state.room };
         await Sync.mutateRoom(state.roomCode, (cur) => {
           if (cur.status !== 'playing' || !cur.match || cur.match.awaitingContinue) return false;
           const activePid = Game.getCurrentTurnPlayerId(cur);
@@ -170,11 +182,201 @@
             Game.applyStoppataAction(cur, activePid, action);
           }
           return cur;
-        }, { fast: true, baseState: state.room });
+        }, mutateOpts);
       } catch (err) {
         console.warn('[Bot] Errore mossa bot:', err);
       }
     }, delay);
+  }
+
+  /* ---- Presenza, disconnessione automatica & rientro dal Bot ---- */
+  function isActiveOnlineMatch(room) {
+    return Boolean(
+      room &&
+      !room.isLocal &&
+      (room.status === 'playing' || room.status === 'hand_summary')
+    );
+  }
+
+  function clearPresenceTimers(resetTracking) {
+    if (state.heartbeatInterval) {
+      clearInterval(state.heartbeatInterval);
+      state.heartbeatInterval = null;
+    }
+    if (state.presenceCheckInterval) {
+      clearInterval(state.presenceCheckInterval);
+      state.presenceCheckInterval = null;
+    }
+    if (resetTracking) {
+      state.presenceRoomCode = '';
+      state.peerPresenceSeenAt = {};
+      state.peerPresenceLastVal = {};
+      state.disconnectInFlight = {};
+      state.isReclaimingControl = false;
+    }
+  }
+
+  function recordPeerPresence(presenceMap, roomData) {
+    const room = roomData || state.room;
+    if (!isActiveOnlineMatch(room)) return;
+    const now = Date.now();
+    const map = presenceMap && typeof presenceMap === 'object' ? presenceMap : {};
+
+    for (const p of room.players || []) {
+      if (p.id === state.localPlayerId) continue;
+      if (p.isBot) {
+        delete state.peerPresenceSeenAt[p.id];
+        delete state.peerPresenceLastVal[p.id];
+        continue;
+      }
+      const rawVal = map[p.id];
+      const val = rawVal != null ? Number(rawVal) : null;
+      if (val === 0) {
+        state.peerPresenceLastVal[p.id] = 0;
+        state.peerPresenceSeenAt[p.id] = 0;
+      } else if (val !== null && Number.isFinite(val) && val > 0) {
+        if (state.peerPresenceLastVal[p.id] !== val) {
+          state.peerPresenceLastVal[p.id] = val;
+          state.peerPresenceSeenAt[p.id] = now;
+        }
+      } else if (state.peerPresenceSeenAt[p.id] == null) {
+        state.peerPresenceSeenAt[p.id] = now;
+      }
+    }
+  }
+
+  function sendOwnHeartbeat(forceValue) {
+    if (state.view !== 'room' || !state.roomCode || !isActiveOnlineMatch(state.room)) return;
+    const me = getLocalPlayer();
+    if (!me) return;
+    if (forceValue === 0) {
+      if (!me.isBot) {
+        Sync.sendPresenceHeartbeat(state.roomCode, state.localPlayerId, 0);
+      }
+      return;
+    }
+    if (me.isBot || !navigator.onLine || document.visibilityState !== 'visible') return;
+    Sync.sendPresenceHeartbeat(state.roomCode, state.localPlayerId, Date.now());
+  }
+
+  async function reclaimLocalPlayerControl() {
+    if (state.isReclaimingControl) return;
+    if (state.view !== 'room' || !state.roomCode || !isActiveOnlineMatch(state.room)) return;
+    if (!navigator.onLine || document.visibilityState !== 'visible') return;
+    const me = getLocalPlayer();
+    if (!me || !me.isBot || !Game.isBotReplacedPlayer(me)) return;
+
+    state.isReclaimingControl = true;
+    try {
+      let reclaimed = false;
+      await Sync.mutateRoom(state.roomCode, (cur) => {
+        if (cur.status !== 'playing' && cur.status !== 'hand_summary') return false;
+        const res = Game.reclaimBotReplacedPlayer(cur, state.localPlayerId, state.nickname);
+        if (!res.reclaimed) return false;
+        cur.presence = Object.assign({}, cur.presence || {}, { [state.localPlayerId]: Date.now() });
+        reclaimed = true;
+        return cur;
+      });
+      if (reclaimed) {
+        showToast('Sei rientrato in partita: hai ripreso il controllo dal Bot!', 'ok');
+      }
+    } catch (err) {
+      console.warn('[Presence] Errore ripresa controllo dal Bot:', err);
+    } finally {
+      state.isReclaimingControl = false;
+    }
+  }
+
+  async function checkDisconnectedPlayers() {
+    const room = state.room;
+    if (state.view !== 'room' || !state.roomCode || !isActiveOnlineMatch(room)) {
+      clearPresenceTimers(false);
+      return;
+    }
+    if (!navigator.onLine || document.visibilityState !== 'visible') return;
+    const me = getLocalPlayer();
+    if (!me || me.isBot) return;
+
+    const now = Date.now();
+    const amHost = isHost();
+    let targets = [];
+    let hostStaggerMs = 0;
+
+    if (amHost) {
+      targets = (room.players || []).filter((p) => !p.isBot && p.id !== state.localPlayerId);
+    } else {
+      const hostPlayer = Game.getPlayerById(room, room.hostId);
+      if (hostPlayer && !hostPlayer.isBot && hostPlayer.id !== state.localPlayerId) {
+        const activeNonHostHumans = (room.players || [])
+          .filter((p) => !p.isBot && p.id !== room.hostId)
+          .sort((a, b) => a.seatIndex - b.seatIndex);
+        const myRank = Math.max(0, activeNonHostHumans.findIndex((p) => p.id === state.localPlayerId));
+        hostStaggerMs = myRank * 3000;
+        targets = [hostPlayer];
+      }
+    }
+
+    for (const target of targets) {
+      const seenAt = state.peerPresenceSeenAt[target.id];
+      if (seenAt == null) {
+        state.peerPresenceSeenAt[target.id] = now;
+        continue;
+      }
+
+      const explicitUnload = seenAt === 0;
+      const threshold = explicitUnload ? hostStaggerMs : (DISCONNECT_TIMEOUT_MS + hostStaggerMs);
+      const elapsed = explicitUnload ? (hostStaggerMs + 1) : (now - seenAt);
+      if (elapsed < threshold) continue;
+
+      const lastAttempt = state.disconnectInFlight[target.id] || 0;
+      if (now - lastAttempt < 6000) continue;
+      state.disconnectInFlight[target.id] = now;
+
+      const expectedLastVal = state.peerPresenceLastVal[target.id];
+      const preferredNewHostId = target.id === room.hostId ? state.localPlayerId : null;
+
+      try {
+        await Sync.mutateRoom(state.roomCode, (cur) => {
+          if (cur.status !== 'playing' && cur.status !== 'hand_summary') return false;
+          const p = Game.getPlayerById(cur, target.id);
+          if (!p || p.isBot) return false;
+          const serverPresence = cur.presence && cur.presence[target.id] != null
+            ? Number(cur.presence[target.id])
+            : null;
+          if (serverPresence !== null && serverPresence > 0 && serverPresence !== expectedLastVal) {
+            // Il giocatore ha appena inviato un battito valido sul server
+            return false;
+          }
+          const res = Game.replacePlayerWithBot(cur, target.id, 'disconnected', preferredNewHostId);
+          return res.replaced ? cur : false;
+        });
+      } catch (err) {
+        console.warn('[Presence] Errore sostituzione Bot per disconnessione:', err);
+      }
+    }
+  }
+
+  function syncPresenceMonitoring() {
+    const room = state.room;
+    if (state.view !== 'room' || !state.roomCode || !isActiveOnlineMatch(room)) {
+      clearPresenceTimers(true);
+      return;
+    }
+
+    if (state.presenceRoomCode !== state.roomCode) {
+      clearPresenceTimers(true);
+      state.presenceRoomCode = state.roomCode;
+    }
+
+    recordPeerPresence(Sync.getLatestPresence(), room);
+
+    if (!state.heartbeatInterval) {
+      sendOwnHeartbeat();
+      state.heartbeatInterval = setInterval(() => sendOwnHeartbeat(), HEARTBEAT_INTERVAL_MS);
+    }
+    if (!state.presenceCheckInterval) {
+      state.presenceCheckInterval = setInterval(() => checkDisconnectedPlayers(), PRESENCE_CHECK_INTERVAL_MS);
+    }
   }
 
   /* ---- Timer di turno sincronizzato ---- */
@@ -196,35 +398,68 @@
     state.turnTimerTriggeredKey = '';
   }
 
-  function updateTurnTimerUI() {
-    const pill = document.getElementById('turn-timer-pill');
-    const txt = document.getElementById('turn-timer-text');
-    const bar = document.getElementById('turn-timer-bar');
-    if (!pill && !txt && !bar) return;
+  function getTurnTimerSnapshot() {
+    const room = state.room;
+    if (!room || room.status !== 'playing' || !room.match || room.match.awaitingContinue) return null;
+    const secs = getTurnTimerSeconds(room);
+    if (!secs) return null;
+    const turnPid = Game.getCurrentTurnPlayerId(room);
+    const turnPlayer = turnPid ? Game.getPlayerById(room, turnPid) : null;
+    if (!turnPid || !turnPlayer || turnPlayer.isBot) return null;
 
-    const remainingMs = Math.max(0, state.turnTimerDeadlineMs - Date.now());
+    const key = `${room.roomCode}:${room.version}:${turnPid}`;
+    const durationMs = secs * 1000;
+    const remainingMs = state.turnTimerKey === key
+      ? Math.max(0, state.turnTimerDeadlineMs - Date.now())
+      : durationMs;
     const remainingSec = Math.ceil(remainingMs / 1000);
-    const pct = state.turnTimerDurationMs > 0
-      ? Math.max(0, Math.min(100, (remainingMs / state.turnTimerDurationMs) * 100))
+    const pct = durationMs > 0
+      ? Math.max(0, Math.min(100, (remainingMs / durationMs) * 100))
       : 0;
+    const warnSec = Math.min(20, Math.max(12, Math.round(secs * 0.4)));
+    const tier = remainingSec <= 10 ? 'danger' : remainingSec <= warnSec ? 'warn' : 'ok';
+    const barColor = tier === 'danger'
+      ? 'bg-red-500 animate-pulse'
+      : tier === 'warn'
+        ? 'bg-amber-400'
+        : 'bg-emerald-400';
+    const pillTone = tier === 'danger'
+      ? 'border-red-400/80 bg-red-950/85 text-red-200 animate-pulse'
+      : tier === 'warn'
+        ? 'border-amber-400/65 bg-amber-950/70 text-amber-200'
+        : 'border-emerald-400/45 bg-black/40 text-emerald-100';
 
-    if (txt) {
-      txt.textContent = remainingMs <= 0 ? '⏱ 0s' : `⏱ ${remainingSec}s`;
-    }
-    if (bar) {
-      bar.style.width = `${pct}%`;
-      bar.className = 'h-full transition-[width] duration-200 ease-linear ' + (
-        remainingSec <= 10 ? 'bg-red-400' : remainingSec <= 20 ? 'bg-amber-400' : 'bg-emerald-400'
-      );
-    }
-    if (pill) {
-      const tone = remainingSec <= 10
-        ? 'border-red-400/70 bg-red-950/75 text-red-200 animate-pulse'
-        : remainingSec <= 20
-          ? 'border-amber-400/60 bg-amber-950/60 text-amber-200'
-          : 'border-emerald-400/40 bg-black/35 text-emerald-100';
-      pill.className = `inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-black tabular-nums ${tone}`;
-    }
+    return {
+      key,
+      secs,
+      durationMs,
+      remainingMs,
+      remainingSec,
+      pct,
+      tier,
+      barColor,
+      pillTone
+    };
+  }
+
+  function updateTurnTimerUI() {
+    const snap = getTurnTimerSnapshot();
+    if (!snap) return;
+
+    const textLabel = snap.remainingMs <= 0 ? '⏱ 0s' : `⏱ ${snap.remainingSec}s`;
+    document.querySelectorAll('[data-turn-timer-text]').forEach((el) => {
+      el.textContent = textLabel;
+    });
+    document.querySelectorAll('[data-turn-timer-bar]').forEach((el) => {
+      el.style.width = `${snap.pct}%`;
+      el.className = `h-full rounded-full transition-[width] duration-200 ease-linear ${snap.barColor}`;
+    });
+    document.querySelectorAll('[data-turn-timer-pill]').forEach((el) => {
+      const sizeCls = el.getAttribute('data-timer-size') === 'xs'
+        ? 'px-1.5 py-0.5 text-[9px]'
+        : 'px-2 py-0.5 text-[10px]';
+      el.className = `inline-flex items-center gap-1 rounded-full border font-black tabular-nums ${sizeCls} ${snap.pillTone}`;
+    });
   }
 
   function tickTurnTimer() {
@@ -302,36 +537,53 @@
     updateTurnTimerUI();
   }
 
-  function renderTurnTimerHTML() {
-    const room = state.room;
-    if (!room || room.status !== 'playing' || !room.match || room.match.awaitingContinue) return '';
-    const secs = getTurnTimerSeconds(room);
-    if (!secs) return '';
-    const turnPid = Game.getCurrentTurnPlayerId(room);
-    const turnPlayer = turnPid ? Game.getPlayerById(room, turnPid) : null;
-    if (!turnPid || !turnPlayer || turnPlayer.isBot) return '';
+  function renderTurnTimerHTML(variant) {
+    const snap = getTurnTimerSnapshot();
+    if (!snap) return '';
+    const mode = variant || 'center';
+    const textLabel = snap.remainingMs <= 0 ? '⏱ 0s' : `⏱ ${snap.remainingSec}s`;
 
-    const key = `${room.roomCode}:${room.version}:${turnPid}`;
-    const durationMs = secs * 1000;
-    const remainingMs = state.turnTimerKey === key
-      ? Math.max(0, state.turnTimerDeadlineMs - Date.now())
-      : durationMs;
-    const remainingSec = Math.ceil(remainingMs / 1000);
-    const pct = Math.max(0, Math.min(100, (remainingMs / durationMs) * 100));
-    const pillTone = remainingSec <= 10
-      ? 'border-red-400/70 bg-red-950/75 text-red-200 animate-pulse'
-      : remainingSec <= 20
-        ? 'border-amber-400/60 bg-amber-950/60 text-amber-200'
-        : 'border-emerald-400/40 bg-black/35 text-emerald-100';
-    const barColor = remainingSec <= 10 ? 'bg-red-400' : remainingSec <= 20 ? 'bg-amber-400' : 'bg-emerald-400';
+    if (mode === 'local') {
+      const label = state.room && state.room.match && state.room.match.phase === 'stoppata'
+        ? 'Tempo per calare'
+        : 'Tempo per puntare';
+      return `
+        <div class="w-full rounded-2xl border border-white/10 bg-black/30 px-3 py-2 space-y-1.5">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-[10px] font-bold uppercase tracking-wider text-emerald-200/85">${label}</span>
+            <span data-turn-timer-pill class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-black tabular-nums ${snap.pillTone}">
+              <span data-turn-timer-text>${textLabel}</span>
+            </span>
+          </div>
+          <div class="h-2.5 w-full overflow-hidden rounded-full bg-black/55 border border-white/10">
+            <div data-turn-timer-bar class="h-full rounded-full transition-[width] duration-200 ease-linear ${snap.barColor}" style="width: ${snap.pct}%"></div>
+          </div>
+        </div>
+      `;
+    }
+
+    if (mode === 'opponent') {
+      return `
+        <div class="w-full pt-0.5 space-y-1">
+          <div class="flex items-center justify-end">
+            <span data-turn-timer-pill data-timer-size="xs" class="inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[9px] font-black tabular-nums ${snap.pillTone}">
+              <span data-turn-timer-text>${textLabel}</span>
+            </span>
+          </div>
+          <div class="h-1.5 w-full overflow-hidden rounded-full bg-black/55 border border-white/10">
+            <div data-turn-timer-bar class="h-full rounded-full transition-[width] duration-200 ease-linear ${snap.barColor}" style="width: ${snap.pct}%"></div>
+          </div>
+        </div>
+      `;
+    }
 
     return `
-      <div class="mx-auto flex w-full max-w-[220px] flex-col items-center gap-1 pt-0.5">
-        <span id="turn-timer-pill" class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-black tabular-nums ${pillTone}">
-          <span id="turn-timer-text">⏱ ${remainingSec}s</span>
+      <div class="mx-auto flex w-full max-w-[260px] flex-col items-center gap-1 pt-0.5">
+        <span data-turn-timer-pill class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-black tabular-nums ${snap.pillTone}">
+          <span data-turn-timer-text>${textLabel}</span>
         </span>
-        <div class="h-1.5 w-full overflow-hidden rounded-full bg-black/45 border border-white/10">
-          <div id="turn-timer-bar" class="h-full transition-[width] duration-200 ease-linear ${barColor}" style="width: ${pct}%"></div>
+        <div class="h-2 w-full overflow-hidden rounded-full bg-black/50 border border-white/10">
+          <div data-turn-timer-bar class="h-full rounded-full transition-[width] duration-200 ease-linear ${snap.barColor}" style="width: ${snap.pct}%"></div>
         </div>
       </div>
     `;
@@ -346,6 +598,9 @@
         state.roomCode = code;
         state.view = 'room';
         state.errorMsg = '';
+        if (data && data.updatedBy && data.updatedBy !== state.localPlayerId) {
+          state.peerPresenceSeenAt[data.updatedBy] = Date.now();
+        }
         // Aggiorna draft puntata se cambia turno/fase
         if (data.status === 'playing' && data.match && (data.match.phase === 'punto_piccolo' || data.match.phase === 'punto_grosso')) {
           const legal = Game.getLegalBetActions(data, state.localPlayerId);
@@ -363,9 +618,14 @@
         render();
         scheduleBotTurnIfNeeded();
         syncTurnTimer();
+        syncPresenceMonitoring();
+        reclaimLocalPlayerControl();
       },
       (err) => {
         showToast(err.message || 'Errore connessione stanza', 'error');
+      },
+      (presenceMap, rawData) => {
+        recordPeerPresence(presenceMap, rawData || state.room);
       }
     );
   }
@@ -432,15 +692,21 @@
     }
   }
 
-  function handleLeaveRoom() {
+  function handleLeaveRoom(options) {
+    const keepSavedCode = Boolean(options && options.keepSavedCode);
     clearBotTimer();
     clearTurnTimer();
+    clearPresenceTimers(true);
     Sync.unsubscribeRoom();
-    Sync.saveRoomCode('');
+    if (!keepSavedCode) {
+      Sync.saveRoomCode('');
+      state.savedRoomCode = '';
+    } else {
+      state.savedRoomCode = Sync.getSavedRoomCode();
+    }
     Sync.updateUrlRoomParam('');
     state.room = null;
     state.roomCode = '';
-    state.savedRoomCode = '';
     state.view = 'home';
     state.isSubmittingMove = false;
     state.dirtyLobbyInputId = '';
@@ -571,6 +837,12 @@
       await state.lobbySettingsQueue;
       if (!state.room || state.room.status !== 'lobby') return;
       const s = state.room.settings;
+      const minMult = Game.MIN_STARTING_CHIPS_MULTIPLIER || 10;
+      const minStartChips = s.misera * minMult;
+      if (s.startingChips < minStartChips) {
+        showToast(`Il budget iniziale deve essere almeno ${minMult}× la misera (min. ${minStartChips}).`, 'error');
+        return;
+      }
       const potCheck = Game.validatePotSplit(s.misera, state.room.players.length, s.smallPotValue, s.bigPotValue);
       if (!potCheck.valid) {
         showToast(potCheck.error, 'error');
@@ -720,6 +992,12 @@
   async function handleAbandonMatch() {
     if (state.isSubmittingMove) return;
     state.activeModal = null;
+    const keepSavedCode = Boolean(
+      state.room &&
+      !state.room.isLocal &&
+      state.roomCode &&
+      (state.room.status === 'playing' || state.room.status === 'hand_summary')
+    );
     if (state.room && !state.room.isLocal && state.roomCode) {
       state.isSubmittingMove = true;
       try {
@@ -733,7 +1011,7 @@
         state.isSubmittingMove = false;
       }
     }
-    handleLeaveRoom();
+    handleLeaveRoom({ keepSavedCode });
   }
 
   async function handleLeaveLobby() {
@@ -927,7 +1205,10 @@
     const dealCfg = Game.DEAL_CONFIG[potCount];
     const potCheck = Game.validatePotSplit(s.misera, potCount, s.smallPotValue, s.bigPotValue);
     const totalPot = s.misera * potCount;
-    const canStart = host && n >= 3 && n <= 6 && potCheck.valid;
+    const minMult = Game.MIN_STARTING_CHIPS_MULTIPLIER || 10;
+    const minStartingChips = s.misera * minMult;
+    const chipsCheckValid = s.startingChips >= minStartingChips;
+    const canStart = host && n >= 3 && n <= 6 && potCheck.valid && chipsCheckValid;
     const durationMode = s.durationMode || 'rounds';
     const totalHands = Math.max(1, Math.floor(Number(s.totalHands) || 1));
     const turnTimerSec = getTurnTimerSeconds(room);
@@ -1023,7 +1304,7 @@
           <div class="grid grid-cols-2 gap-3">
             <div>
               <label class="mb-1 block text-[11px] font-bold text-emerald-100/90">Budget iniziale</label>
-              <input id="set-chips" type="number" min="10" max="10000" step="10" value="${s.startingChips}" ${host ? '' : 'disabled'}
+              <input id="set-chips" type="number" min="${minStartingChips}" max="50000" step="10" value="${s.startingChips}" ${host ? '' : 'disabled'}
                 class="w-full rounded-xl border border-amber-400/25 bg-black/35 px-3 py-2 text-sm font-bold text-white outline-none focus:border-amber-300 disabled:opacity-60" />
             </div>
             <div>
@@ -1032,6 +1313,9 @@
                 class="w-full rounded-xl border border-amber-400/25 bg-black/35 px-3 py-2 text-sm font-bold text-white outline-none focus:border-amber-300 disabled:opacity-60" />
             </div>
           </div>
+          <p class="-mt-2 text-[10px] ${chipsCheckValid ? 'text-emerald-200/70' : 'font-bold text-red-300'}">
+            Il budget iniziale deve essere almeno ${minMult}× la misera (min. ${minStartingChips} fiches).
+          </p>
 
           <!-- Suddivisione Piatto -->
           <div class="rounded-2xl border border-amber-400/20 bg-black/25 p-3 space-y-2">
@@ -1177,17 +1461,21 @@
         state.dirtyLobbyInputId = '';
         state.dirtyLobbyInputVal = '';
         const val = Math.max(Game.MIN_MISERA || 2, Math.floor(Number(e.target.value) || 100));
+        const minAllowed = (state.room && state.room.settings ? state.room.settings.misera : 10) * minMult;
+        if (val < minAllowed) {
+          showToast(`Budget minimo: ${minAllowed} fiches (${minMult}× la misera).`, 'info');
+        }
         updateLobbySettings((cur) => {
-          cur.settings.startingChips = Math.max(val, cur.settings.misera);
+          cur.settings.startingChips = Math.max(val, cur.settings.misera * minMult);
         });
       });
       document.getElementById('set-misera')?.addEventListener('change', (e) => {
         state.dirtyLobbyInputId = '';
         state.dirtyLobbyInputVal = '';
-        const val = Math.max(Game.MIN_MISERA || 2, Math.floor(Number(e.target.value) || 10));
+        const val = Math.min(5000, Math.max(Game.MIN_MISERA || 2, Math.floor(Number(e.target.value) || 10)));
         updateLobbySettings((cur) => {
           cur.settings.misera = val;
-          if (cur.settings.startingChips < val) cur.settings.startingChips = val * 10;
+          if (cur.settings.startingChips < val * minMult) cur.settings.startingChips = val * minMult;
           const cnt = Math.max(3, Math.min(6, cur.players.length));
           const split = Game.computeDefaultPotSplit(val, cnt);
           cur.settings.smallPotValue = split.smallPotValue;
@@ -1286,8 +1574,9 @@
     const me = getLocalPlayer();
     const myId = state.localPlayerId;
     const isSpectator = !me || me.eliminated || !match.activeOrder.includes(myId);
+    const isBotReplacedMe = Boolean(me && me.isBot && Game.isBotReplacedPlayer(me));
     const turnPid = Game.getCurrentTurnPlayerId(room);
-    const isMyTurn = !isSpectator && turnPid === myId && !match.awaitingContinue;
+    const isMyTurn = !isSpectator && !isBotReplacedMe && turnPid === myId && !match.awaitingContinue;
     const phase = match.phase;
 
     const phaseLabel = phase === 'punto_piccolo'
@@ -1336,7 +1625,7 @@
         </div>
 
         <!-- Avversari -->
-        <div class="grid ${opponents.length <= 2 ? 'grid-cols-2' : opponents.length === 3 ? 'grid-cols-3' : 'grid-cols-3 sm:grid-cols-5'} gap-1.5">
+        <div class="grid ${opponents.length === 1 ? 'grid-cols-1 max-w-xs mx-auto w-full' : opponents.length === 2 ? 'grid-cols-2' : opponents.length === 3 ? 'grid-cols-3' : 'grid-cols-3 sm:grid-cols-5'} gap-1.5">
           ${opponents.map((op) => {
             const isTurn = turnPid === op.id && !match.awaitingContinue;
             const isDealer = match.dealerId === op.id;
@@ -1354,6 +1643,10 @@
               else if (part.contributed > 0) statusPill = `<span class="rounded bg-emerald-900/90 px-1 py-0.5 text-[9px] font-bold text-emerald-100">${part.contributed}</span>`;
               else if (part.hasActed) statusPill = `<span class="rounded bg-white/10 px-1 py-0.5 text-[9px] font-semibold text-emerald-200/80">Passo</span>`;
             }
+            if (!statusPill && Game.isBotReplacedPlayer(op)) {
+              const repLabel = op.disconnected ? 'Disconnesso · Bot' : 'Uscito · Bot';
+              statusPill = `<span class="rounded bg-sky-500/20 border border-sky-400/40 px-1 py-0.5 text-[9px] font-bold text-sky-200 truncate">${repLabel}</span>`;
+            }
 
             return `
               <div class="rounded-xl border ${isTurn ? 'turn-ring bg-emerald-900/75' : 'border-white/12 bg-black/30'} px-2 py-1.5 flex flex-col justify-between gap-1 min-w-0 ${part && part.folded ? 'opacity-55' : ''}">
@@ -1366,6 +1659,7 @@
                   <span class="font-bold text-emerald-100/90">${phase === 'punto_piccolo' ? cardCount + '/' + totalHeld : totalHeld} 🂠</span>
                 </div>
                 <div class="h-4 flex items-center">${statusPill}</div>
+                ${isTurn && !op.isBot ? renderTurnTimerHTML('opponent') : ''}
               </div>
             `;
           }).join('')}
@@ -1386,7 +1680,15 @@
         ${isSpectator ? `
           <div class="gold-card rounded-2xl p-4 text-center">
             <p class="text-xs font-bold text-amber-200">Modalità Spettatore</p>
-            <p class="mt-0.5 text-[11px] text-emerald-200/80">Sei stato eliminato (fiches sotto la misera). Stai seguendo la mano.</p>
+            <p class="mt-0.5 text-[11px] text-emerald-200/80">${me && me.chips <= 0 ? 'Sei rimasto a 0 fiches: le tue carte sono state coperte. Stai seguendo la mano come spettatore.' : 'Sei stato eliminato (fiches sotto la misera). Stai seguendo la mano.'}</p>
+          </div>
+        ` : isBotReplacedMe ? `
+          <div class="gold-card rounded-2xl p-4 text-center space-y-2.5">
+            <p class="text-xs font-bold text-sky-200">🤖 Un Bot sta giocando temporaneamente al tuo posto</p>
+            <p class="text-[11px] text-emerald-200/80">Ripristino automatico del controllo in corso...</p>
+            <button type="button" id="btn-reclaim-now" class="gold-btn rounded-xl px-4 py-2 text-xs font-black">
+              Riprendi controllo ora
+            </button>
           </div>
         ` : renderLocalPlayerArea(me, isMyTurn)}
       </div>
@@ -1397,6 +1699,7 @@
     bindTableEvents(isMyTurn);
     bindCommonModalTriggers();
     document.getElementById('btn-share-top')?.addEventListener('click', handleShareLink);
+    document.getElementById('btn-reclaim-now')?.addEventListener('click', reclaimLocalPlayerControl);
   }
 
   function renderCenterBetting() {
@@ -1442,7 +1745,7 @@
             ${turnPid === state.localPlayerId ? '★ È il tuo turno!' : 'Turno di ' + esc(turnName)}
           </p>
         ` : ''}
-        ${renderTurnTimerHTML()}
+        ${renderTurnTimerHTML('center')}
       </div>
     `;
   }
@@ -1495,12 +1798,20 @@
           </div>
         ` : ''}
 
+        ${match.coveredCards && match.coveredCards.length > 0 ? `
+          <div class="flex items-center justify-center">
+            <span class="rounded-full bg-black/40 border border-white/15 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-200/80">
+              🂠 ${match.coveredCards.length} carte coperte (eliminati)
+            </span>
+          </div>
+        ` : ''}
+
         ${turnPid ? `
           <p class="text-xs font-bold ${turnPid === state.localPlayerId ? 'text-amber-300' : 'text-emerald-100/90'}">
             ${turnPid === state.localPlayerId ? '★ Tocca a te calare!' : 'Sta giocando ' + esc(turnName)}
           </p>
         ` : ''}
-        ${renderTurnTimerHTML()}
+        ${renderTurnTimerHTML('center')}
       </div>
     `;
   }
@@ -1564,7 +1875,7 @@
           <!-- Barra Azioni Puntata -->
           ${part && part.folded ? `
             <div class="rounded-xl bg-red-950/60 border border-red-400/30 py-2 text-center text-xs font-bold text-red-200">Hai lasciato questa puntata</div>
-          ` : isMyTurn && legal ? renderBetControls(legal) : `
+          ` : isMyTurn && legal ? `${renderTurnTimerHTML('local')}${renderBetControls(legal)}` : `
             <div class="rounded-xl bg-black/25 border border-white/10 py-2 text-center text-[11px] font-semibold text-emerald-200/75">
               In attesa degli altri giocatori...
             </div>
@@ -1592,6 +1903,7 @@
         </div>
 
         <!-- Mano Stoppata -->
+        ${isMyTurn && legal ? renderTurnTimerHTML('local') : ''}
         <div class="hand-scroll flex items-end ${hand.length <= 5 ? 'justify-center' : 'justify-start'} gap-1.5 pt-2.5 pb-1 px-1">
           ${hand.map((c) => {
             const canPlay = isMyTurn && playableSet.has(c.id);
@@ -1800,6 +2112,12 @@
             </div>
           ` : ''}
 
+          ${res.bustedIds && res.bustedIds.length > 0 ? `
+            <div class="rounded-2xl border border-red-400/50 bg-red-950/65 px-3 py-2 text-center text-[11px] font-semibold text-red-100">
+              Eliminati a 0 fiches (carte coperte): <strong>${res.bustedIds.map((id) => esc(Game.getPlayerName(state.room, id))).join(', ')}</strong>
+            </div>
+          ` : ''}
+
           <button type="button" id="btn-continue-showdown" class="gold-btn w-full rounded-2xl py-3 text-sm font-black">
             Continua
           </button>
@@ -1847,6 +2165,7 @@
                   <div class="flex items-center gap-1.5 flex-wrap">
                     <span class="text-xs font-extrabold text-white">${esc(r.name)}</span>
                     ${r.strusht ? `<span class="rounded-full bg-amber-500/25 border border-amber-300/60 px-2 py-0.5 text-[9px] font-black text-amber-200">Strush't!</span>` : ''}
+                    ${r.winnerCapped ? `<span class="rounded-full bg-sky-500/20 border border-sky-400/50 px-2 py-0.5 text-[9px] font-bold text-sky-200">Cap All-in (${r.winnerStakeCap})</span>` : ''}
                     ${r.capped ? `<span class="rounded-full bg-red-950 border border-red-400/50 px-2 py-0.5 text-[9px] font-bold text-red-200">Tutto il saldo</span>` : ''}
                   </div>
                   <div class="text-right shrink-0">
@@ -1902,7 +2221,9 @@
     const host = isHost();
     const medals = ['🥇', '🥈', '🥉'];
     let reasonText = '';
-    if (room.finishReason === 'insufficient_players') {
+    if (room.finishReason === 'last_player_standing') {
+      reasonText = 'È rimasto un solo giocatore con fiches: vince la mano e la partita termina automaticamente!';
+    } else if (room.finishReason === 'insufficient_players') {
       reasonText = 'Partita conclusa: meno di 3 giocatori rimasti con la misera.';
     } else if (room.finishReason === 'ended_by_host') {
       reasonText = 'Partita interrotta dall\'host.';
@@ -2002,37 +2323,103 @@
     } else if (state.activeModal === 'rules') {
       modalRoot.innerHTML = `
         <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm" id="modal-backdrop">
-          <div class="gold-card w-full max-w-md max-h-[82vh] overflow-y-auto rounded-3xl p-4 space-y-3 text-xs text-emerald-100/90 leading-relaxed">
-            <div class="flex items-center justify-between sticky top-0 bg-felt-900/95 pb-2 border-b border-white/10">
-              <h3 class="text-base font-black text-amber-300">Regole Rapide — La Stoppa</h3>
+          <div class="gold-card w-full max-w-md max-h-[84vh] overflow-y-auto rounded-3xl p-4 space-y-3 text-xs text-emerald-100/90 leading-relaxed">
+            <div class="flex items-center justify-between sticky top-0 z-10 -mx-4 -mt-4 px-4 pt-4 pb-2.5 bg-felt-900/95 backdrop-blur border-b border-amber-400/20 rounded-t-3xl">
+              <h3 class="text-base font-black text-amber-300">Regolamento — La Stoppa</h3>
               <button type="button" id="btn-close-modal" class="rounded-lg p-1 text-emerald-200 hover:bg-white/10"><i data-lucide="x" class="h-4 w-4"></i></button>
             </div>
-            <div>
-              <p class="font-bold text-amber-200">Punteggi Primiera (Punto Piccolo & Grosso)</p>
-              <p class="mt-0.5">7=21 · 6=18 · A=16 · 5=15 · 4=14 · 3=13 · 2=12 · F/C/R=10. Max: <strong>55 pt</strong> (7+6+Asso dello stesso seme). Vince chi ha più carte dello stesso seme (max 3), poi somma punti, poi priorità di mano.</p>
+
+            <div class="rounded-2xl border border-white/10 bg-black/25 p-3 space-y-1">
+              <p class="font-bold text-amber-200">1. Cos'è e obiettivo del gioco</p>
+              <p><strong>La Stoppa</strong> è un gioco di carte italiano per <strong>3–6 giocatori</strong> con fiches virtuali.</p>
+              <p>L'obiettivo è accumulare più fiches possibili al termine della partita vincendo i piatti di ogni mano (Punti Piccoli, Punto Grosso) e scartando per primi tutte le proprie carte nella fase finale (La Stoppata).</p>
             </div>
-            <div>
-              <p class="font-bold text-amber-200">Mazzo e Distribuzione</p>
-              <p class="mt-0.5">3 gioc.: 39 carte (−1 Re), seq. 3-3-3-3-1<br/>4 gioc.: 40 carte, seq. 3-3-3-1<br/>5 gioc.: 40 carte, seq. 3-3-2<br/>6 gioc.: 36 carte (−4 Re), seq. 3-3</p>
+
+            <div class="rounded-2xl border border-white/10 bg-black/25 p-3 space-y-2">
+              <p class="font-bold text-amber-200">2. Come si divide ogni mano (le 3 fasi)</p>
+              <p>All'inizio di ogni mano tutti i giocatori versano la <strong>misera</strong> (quota d'ingresso), che forma il piatto diviso in <strong>Punti Piccoli</strong> e <strong>1 Punto Grosso</strong>. Il primo mazziere è estratto a caso, poi ruota. Parla per primo il giocatore subito dopo il mazziere (<strong>di mano</strong>, priorità 1°) fino al mazziere (ultimo).</p>
+              <div class="space-y-1.5 pl-1">
+                <p><strong class="text-amber-100">1. Punti Piccoli</strong> — Le carte vengono distribuite a piccoli gruppi (es. 3 alla volta). Per ogni distribuzione si fa un giro di puntate solo sulle carte appena ricevute. Chi vince incassa il Punto Piccolo + le puntate del giro. Le carte ricevute non si scartano: restano in mano e si sommano a quelle dei giri successivi.</p>
+                <p><strong class="text-amber-100">2. Punto Grosso</strong> — Completata la distribuzione, si fa un ultimo giro di puntate valutando l'<strong>intera mano accumulata</strong>. Chi vince incassa il Punto Grosso + le puntate del giro.</p>
+                <div class="rounded-xl border border-emerald-400/25 bg-emerald-950/60 p-2.5 space-y-1">
+                  <p><strong class="text-amber-100">3. La Stoppata</strong> — Conclusi i giri di puntate, tutti giocano usando l'intera mano di carte accumulata: lo scopo di questa fase è <strong>liberarsi di tutte le proprie carte prima degli avversari</strong>:</p>
+                  <ul class="list-disc pl-4 space-y-1 text-[11px] text-emerald-100/90">
+                    <li>Il giocatore di mano apre calando sul tavolo <strong>una carta a sua scelta</strong>.</li>
+                    <li>Da quel momento si procede a turno calando una carta del <strong>valore numerico immediatamente successivo in ordine crescente, indipendentemente dal seme</strong> (conta unicamente il numero/valore della carta, il seme non ha alcuna importanza).</li>
+                    <li>Se un valore non è più nelle mani di nessuno, viene saltato in automatico; chi non possiede la carta richiesta <strong>passa il turno</strong>.</li>
+                    <li>Chi cala il valore più alto ancora presente in gioco chiude la scala e <strong>riapre subito</strong> con qualsiasi carta.</li>
+                    <li><strong>Mosse speciali</strong>: puoi calare <strong>tutti gli Assi</strong> insieme in apertura o sopra un altro Asso, e <strong>tutt'e 4 le carte dello stesso valore</strong> insieme in un colpo solo.</li>
+                  </ul>
+                </div>
+              </div>
             </div>
-            <div>
-              <p class="font-bold text-amber-200">Puntate & All-in (Pareggio al tavolo)</p>
-              <p class="mt-0.5">Nessun debito e nessuna ricarica. Se un giocatore vuole giocare ma ha meno fiches della puntata corrente, va in <strong>All-in</strong>: la puntata del turno scende a quell'importo per tutti e l'eventuale eccesso viene subito restituito.</p>
+
+            <div class="rounded-2xl border border-white/10 bg-black/25 p-3 space-y-1.5">
+              <p class="font-bold text-amber-200">3. Criteri di vittoria</p>
+              <ul class="space-y-1.5 text-[11px]">
+                <li><strong class="text-amber-100">Punti Piccoli e Punto Grosso</strong>:
+                  <ul class="list-disc pl-4 mt-0.5 space-y-0.5">
+                    <li>Se tutti gli altri lasciano (Fold), vince l'ultimo giocatore rimasto.</li>
+                    <li>Se nessuno punta (tutti fanno Passo), vince il <strong>mazziere</strong> senza mostrare le carte.</li>
+                    <li>Altrimenti si va allo <strong>showdown</strong> e vince, in ordine: <strong>1)</strong> chi ha <strong>più carte dello stesso seme</strong> (massimo 3); <strong>2)</strong> a parità di numero, la <strong>somma punti Primiera</strong> più alta; <strong>3)</strong> a parità perfetta, chi ha <strong>priorità di mano</strong> (servito prima).</li>
+                  </ul>
+                </li>
+                <li><strong class="text-amber-100">La Stoppata</strong>: vince subito chi resta senza carte in mano! Ogni altro giocatore gli paga <strong>1 misera per ogni coppia di carte rimaste</strong>; l'eventuale carta dispari non si paga (<strong>Strush't!</strong>). Se chi vince ha meno fiches del dovuto, vale il <strong>tetto simmetrico All-in</strong>: da ciascun avversario incassa al massimo il proprio saldo pre-vittoria (stessa regola per <em>Poverello</em> e <em>Ricchezza</em>). Se il giocatore di mano chiude tutte le carte al primo turno senza che nessuno passi è <strong>Stoppata di Mano</strong>.
+                  <span class="block mt-1 rounded-lg bg-emerald-950/70 border border-emerald-400/20 px-2 py-1 text-emerald-100/85"><em>Esempio:</em> con misera 10 e 5 carte rimaste paghi 20 (2 coppie) e la 5ª carta è <em>Strush't!</em> (gratuita).</span>
+                </li>
+                <li><strong class="text-amber-100">Vittoria della partita</strong>: termina al completamento dei <strong>giri di mazzieri</strong> o del <strong>numero di mani</strong> scelti in lobby, subito se resta <strong>1 solo giocatore</strong> con fiches, oppure a fine mano se restano <strong>meno di 3 giocatori</strong> con fiches sufficienti per la misera. Vince chi ha più fiches in classifica finale.</li>
+              </ul>
             </div>
-            <div>
-              <p class="font-bold text-amber-200">La Stoppata</p>
-              <p class="mt-0.5">Si calano carte in ordine crescente (dal valore scelto fino al Re, o Cavallo se i Re mancano/finiscono). Si possono calare tutti gli Assi in apertura o su Asso, e tutti e 4 i semi insieme. I valori esauriti vengono saltati in automatico. Chi finisce per primo vince: ogni altro giocatore paga <strong>1 misera ogni coppia di carte rimaste</strong>; l'eventuale carta dispari non si paga (<strong>Strush't!</strong>).</p>
+
+            <div class="rounded-2xl border border-white/10 bg-black/25 p-3 space-y-1.5">
+              <p class="font-bold text-amber-200">4. Punteggi Primiera (Punti Piccoli e Punto Grosso)</p>
+              <p>Valore delle carte per il calcolo del punto (si sommano al massimo le <strong>3 carte migliori dello stesso seme</strong>):</p>
+              <p class="font-semibold text-white">7 = 21 · 6 = 18 · Asso = 16 · 5 = 15 · 4 = 14 · 3 = 13 · 2 = 12 · Fante / Cavallo / Re = 10</p>
+              <p>Punteggio massimo: <strong>55 pt</strong> (7 + 6 + Asso dello stesso seme).</p>
+              <p class="rounded-lg bg-emerald-950/70 border border-emerald-400/20 px-2 py-1 text-[11px] text-emerald-100/85"><em>Esempio:</em> 3 carte di Coppe (7 + 6 + 2 = 51 pt) battono 2 carte di Denari (7 + 6 = 39 pt), perché conta prima il numero di carte dello stesso seme.</p>
             </div>
-            <div>
-              <p class="font-bold text-amber-200">Poverello & Ricchezza</p>
-              <p class="mt-0.5">Attivi di default (disattivabili in lobby): con 0 figure (<em>Poverello</em>) o 4 Re (<em>Ricchezza</em>, off a 6 gioc.) la Stoppata non si gioca e ogni altro giocatore versa la <strong>misera</strong> al titolare.</p>
+
+            <div class="rounded-2xl border border-white/10 bg-black/25 p-3 space-y-1">
+              <p class="font-bold text-amber-200">5. Mazzo e distribuzione carte</p>
+              <ul class="space-y-0.5 text-[11px]">
+                <li><strong>3 giocatori</strong>: 39 carte (−1 Re casuale) · 13 carte/gioc. · giri <code class="rounded bg-black/40 px-1">3-3-3-3-1</code></li>
+                <li><strong>4 giocatori</strong>: 40 carte · 10 carte/gioc. · giri <code class="rounded bg-black/40 px-1">3-3-3-1</code></li>
+                <li><strong>5 giocatori</strong>: 40 carte · 8 carte/gioc. · giri <code class="rounded bg-black/40 px-1">3-3-2</code></li>
+                <li><strong>6 giocatori</strong>: 36 carte (−tutti e 4 i Re) · 6 carte/gioc. · giri <code class="rounded bg-black/40 px-1">3-3</code></li>
+              </ul>
             </div>
-            <div class="rounded-xl border border-amber-400/30 bg-black/30 p-3">
-              <p class="font-bold text-amber-300">Avviso 18+ · Fiches virtuali & Gioco responsabile</p>
+
+            <div class="rounded-2xl border border-white/10 bg-black/25 p-3 space-y-1.5">
+              <p class="font-bold text-amber-200">6. Puntate e All-in (pareggio al tavolo)</p>
+              <p>Non esistono debiti né ricariche. Nei giri di puntata puoi fare <strong>Passo</strong> (se nessuno ha puntato), <strong>Punta/Rilancia</strong>, <strong>Vedi</strong>, <strong>Lascia</strong> o <strong>All-in</strong>.</p>
+              <p>Se vuoi giocare ma hai meno fiches della puntata corrente, vai in <strong>All-in</strong>: la puntata del giro scende al tuo saldo per tutti, i rilanci si bloccano e l'eccesso viene subito restituito agli altri.</p>
+              <p class="rounded-lg bg-emerald-950/70 border border-emerald-400/20 px-2 py-1 text-[11px] text-emerald-100/85"><em>Esempio:</em> puntata a 20, vai All-in con 12 → tutti pareggiano a 12 e chi aveva messo 20 recupera subito 8 fiches.</p>
+            </div>
+
+            <div class="rounded-2xl border border-white/10 bg-black/25 p-3 space-y-1.5">
+              <p class="font-bold text-amber-200">7. Casi speciali e varianti (configurabili in lobby)</p>
+              <p>Prima della Stoppata si verificano eventuali mani speciali:</p>
+              <ul class="list-disc pl-4 space-y-1 text-[11px]">
+                <li><strong>Ricchezza (4 Re)</strong> <em>(attivo di default, off a 6 gioc.)</em>: precede il Poverello; la Stoppata non si gioca e ogni altro giocatore versa la misera al titolare.</li>
+                <li><strong>Poverello / Misera (0 figure)</strong> <em>(attivo di default)</em>: senza Fanti, Cavalli né Re la Stoppata non si gioca e ogni altro giocatore versa la misera al titolare.</li>
+                <li><strong>Varianti opzionali</strong>: annullamento Stoppata senza pagamento con <em>3 Due senza Re</em>, <em>3 Assi senza Re</em> o <em>4 Assi senza Re</em>; possibilità di calare <em>3+ Assi senza Re</em> fuori sequenza.</li>
+              </ul>
+            </div>
+
+            <div class="rounded-2xl border border-white/10 bg-black/25 p-3 space-y-1">
+              <p class="font-bold text-amber-200">8. Regole della partita online</p>
+              <ul class="list-disc pl-4 space-y-1 text-[11px]">
+                <li><strong>Durata e budget</strong>: scelta dall'host in lobby tra <em>Giri di mazzieri</em> o <em>Numero di mani</em>; il budget iniziale deve essere almeno <strong>10× la misera</strong>.</li>
+                <li><strong>Eliminazione</strong>: chi scende a <strong>0 fiches</strong> durante una mano viene eliminato subito dopo quel giro e le sue carte vengono coperte (non riceve altre carte e non gioca la Stoppata). Se resta <strong>1 solo giocatore</strong> con fiches vince la mano (inclusi i piatti residui) e la partita termina subito; se ne restano <strong>2</strong> si completa la mano e poi la partita termina per giocatori insufficienti; se ne restano <strong>3 o più</strong> si continua e dalla mano successiva il mazzo viene adattato al nuovo numero di giocatori. Chi resta sotto la misera tra una mano e l'altra viene eliminato come spettatore.</li>
+                <li><strong>Timer per mossa</strong>: se attivo (30s / 60s / 90s), allo scadere esegue Passo/Lascia nelle puntate o una mossa automatica nella Stoppata.</li>
+                <li><strong>Abbandono o disconnessione</strong>: se un giocatore esce o perde la connessione, un <strong>Bot</strong> gioca al suo posto (mantenendo carte e fiches) finché non rientra in partita o la partita non termina. Se esce l'host, il ruolo passa in automatico a un altro giocatore connesso.</li>
+              </ul>
+            </div>
+
+            <div class="rounded-2xl border border-amber-400/35 bg-black/35 p-3">
+              <p class="font-bold text-amber-300">Avviso 18+ · Fiches virtuali &amp; gioco responsabile</p>
               <p class="mt-1 text-[11px] text-emerald-100/85">
-                Questa applicazione è destinata esclusivamente all'intrattenimento (consigliato 18+).
-                Tutte le puntate avvengono con <strong>fiches virtuali</strong> prive di qualsiasi valore monetario: non si gioca con soldi reali e non sono previsti premi o vincite in denaro.
-                Il gioco d'azzardo reale può creare dipendenza: gioca sempre responsabilmente.
+                Applicazione a puro scopo ricreativo (consigliato 18+). Tutte le puntate usano <strong>fiches virtuali</strong> prive di valore monetario: nessun denaro reale e nessuna vincita in denaro. Gioca sempre responsabilmente.
               </p>
             </div>
           </div>
@@ -2044,8 +2431,8 @@
       const abandonDesc = state.room.isLocal
         ? 'Torna alla schermata Home.'
         : otherHumans.length > 0
-          ? `Trasferisce l'Host a ${esc(otherHumans[0].name)} e mette un Bot al tuo posto.`
-          : 'Esce dalla stanza e torna alla Home.';
+          ? `Trasferisce l'Host a ${esc(otherHumans[0].name)} e mette un Bot al tuo posto finché non rientri o finisce la partita.`
+          : 'Un Bot prende il tuo posto finché non rientri o finisce la partita.';
 
       modalRoot.innerHTML = host ? `
         <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm" id="modal-backdrop">
@@ -2082,7 +2469,7 @@
               <button type="button" id="btn-close-modal" class="rounded-lg p-1 text-emerald-200 hover:bg-white/10"><i data-lucide="x" class="h-4 w-4"></i></button>
             </div>
             <p class="text-xs text-emerald-100/90 leading-relaxed">
-              Vuoi abbandonare la partita? Un <strong>Bot</strong> continuerà a giocare al tuo posto così gli altri potranno proseguire senza blocchi.
+              Vuoi abbandonare la partita? Un <strong>Bot</strong> giocherà al tuo posto finché non rientri nella stanza o la partita non termina.
             </p>
             <div class="grid grid-cols-2 gap-2">
               <button type="button" id="btn-cancel-leave" class="rounded-xl border border-white/15 bg-black/30 py-2.5 text-xs font-bold text-emerald-100 hover:bg-white/10">
@@ -2132,9 +2519,12 @@
         state.roomCode &&
         !(state.room && state.room.isLocal)
       ) {
+        sendOwnHeartbeat();
         Sync.refreshRoom(state.roomCode).then(() => {
           scheduleBotTurnIfNeeded();
           syncTurnTimer();
+          syncPresenceMonitoring();
+          reclaimLocalPlayerControl();
         });
       }
     });
@@ -2145,10 +2535,23 @@
         state.roomCode &&
         !(state.room && state.room.isLocal)
       ) {
+        sendOwnHeartbeat();
         Sync.refreshRoom(state.roomCode, { force: true }).then(() => {
           scheduleBotTurnIfNeeded();
           syncTurnTimer();
+          syncPresenceMonitoring();
+          reclaimLocalPlayerControl();
         });
+      }
+    });
+
+    window.addEventListener('pagehide', () => {
+      if (
+        state.view === 'room' &&
+        state.roomCode &&
+        isActiveOnlineMatch(state.room)
+      ) {
+        sendOwnHeartbeat(0);
       }
     });
 

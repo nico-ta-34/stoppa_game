@@ -39,8 +39,10 @@
   let lastAppliedUpdatedBy = '';
   let lastAppliedUpdatedAtMs = 0;
   let latestRoomState = null;
+  let latestPresence = {};
   let activeRoomCode = '';
   let activeOnUpdate = null;
+  let activeOnPresence = null;
   let lastRefreshAtMs = 0;
   let connectionStatus = 'offline';
   let connectionListeners = [];
@@ -302,6 +304,7 @@
       id: playerId,
       name: cleanName
     });
+    state.presence = { [playerId]: Date.now() };
     const payload = Object.assign({}, state, {
       updatedAt: global.firebase.firestore.FieldValue.serverTimestamp(),
       updatedAtMs: Date.now(),
@@ -310,6 +313,7 @@
 
     await firestore.collection('rooms').doc(roomCode).set(payload);
     latestRoomState = global.StoppaGame.clone(state);
+    latestPresence = Object.assign({}, state.presence);
     saveRoomCode(roomCode);
     updateUrlRoomParam(roomCode);
     setConnectionStatus('online');
@@ -340,9 +344,16 @@
       if (existing) {
         // Riconnessione automatica alla propria mano/posto (ripristina controllo umano se era subentrato un Bot)
         let changed = false;
-        if (existing.abandoned) {
+        if (global.StoppaGame && typeof global.StoppaGame.reclaimBotReplacedPlayer === 'function') {
+          const reclaimRes = global.StoppaGame.reclaimBotReplacedPlayer(data, playerId, cleanName);
+          if (reclaimRes && reclaimRes.reclaimed) {
+            changed = true;
+          }
+        } else if (existing.abandoned || existing.disconnected || existing.botReplaced) {
           existing.isBot = false;
+          existing.botReplaced = false;
           existing.abandoned = false;
+          existing.disconnected = false;
           existing.name = existing.originalName || cleanName;
           changed = true;
         }
@@ -350,12 +361,16 @@
           existing.name = cleanName;
           changed = true;
         }
+        const now = Date.now();
+        data.presence = Object.assign({}, data.presence || {}, { [playerId]: now });
         if (changed) {
           data.version = (data.version || 1) + 1;
           data.updatedAt = global.firebase.firestore.FieldValue.serverTimestamp();
-          data.updatedAtMs = Date.now();
+          data.updatedAtMs = now;
           data.updatedBy = playerId;
           tx.set(ref, data);
+        } else {
+          tx.update(ref, { ['presence.' + playerId]: now });
         }
         joinedState = data;
         return;
@@ -388,6 +403,7 @@
         data.settings.bigPotValue = split.bigPotValue;
       }
 
+      data.presence = Object.assign({}, data.presence || {}, { [playerId]: Date.now() });
       data.version = (data.version || 1) + 1;
       data.updatedAt = global.firebase.firestore.FieldValue.serverTimestamp();
       data.updatedAtMs = Date.now();
@@ -400,6 +416,7 @@
       const cleanJoined = global.StoppaGame.clone(joinedState);
       delete cleanJoined.updatedAt;
       latestRoomState = cleanJoined;
+      latestPresence = Object.assign({}, cleanJoined.presence || {});
     }
     saveRoomCode(roomCode);
     updateUrlRoomParam(roomCode);
@@ -458,8 +475,10 @@
     lastAppliedUpdatedBy = '';
     lastAppliedUpdatedAtMs = 0;
     latestRoomState = null;
+    latestPresence = {};
     activeRoomCode = '';
     activeOnUpdate = null;
+    activeOnPresence = null;
     lastRefreshAtMs = 0;
     localMode = false;
     localRoomState = null;
@@ -479,6 +498,24 @@
 
     if (!fromCache && !hasPendingWrites && incomingVersion > lastConfirmedVersion) {
       lastConfirmedVersion = incomingVersion;
+    }
+
+    // Aggiorna sempre la mappa di presenza anche quando il ping non incrementa version
+    if (data && data.presence && typeof data.presence === 'object') {
+      const nextPresence = Object.assign({}, latestPresence);
+      for (const pid of Object.keys(data.presence)) {
+        const val = Number(data.presence[pid]);
+        if (Number.isFinite(val)) {
+          nextPresence[pid] = val;
+        }
+      }
+      latestPresence = nextPresence;
+      if (latestRoomState) {
+        latestRoomState.presence = Object.assign({}, latestPresence);
+      }
+      if (activeOnPresence) {
+        try { activeOnPresence(Object.assign({}, latestPresence), data); } catch (e) {}
+      }
     }
 
     // Anti-echo / anti-loop / anti-duplicate metadata snapshot guard
@@ -508,7 +545,7 @@
     }
   }
 
-  function subscribeRoom(roomCode, onUpdate, onError) {
+  function subscribeRoom(roomCode, onUpdate, onError, onPresence) {
     if (roomCode === 'LOCAL-BOT' && localMode && localRoomState) {
       if (activeUnsubscribe) {
         try { activeUnsubscribe(); } catch (e) {}
@@ -527,6 +564,7 @@
     unsubscribeRoom();
     activeRoomCode = roomCode;
     activeOnUpdate = onUpdate;
+    activeOnPresence = onPresence || null;
     const ref = getRoomRef(roomCode);
     setConnectionStatus('syncing');
 
@@ -594,6 +632,28 @@
     return null;
   }
 
+  async function sendPresenceHeartbeat(roomCode, playerId, value) {
+    if (localMode || !roomCode || roomCode === 'LOCAL-BOT' || !isFirebaseConfigured()) {
+      return false;
+    }
+    if (value !== 0 && typeof navigator !== 'undefined' && !navigator.onLine) {
+      return false;
+    }
+    try {
+      const pid = playerId || getOrCreatePlayerId();
+      const ts = value === 0 ? 0 : (Number(value) || Date.now());
+      latestPresence[pid] = ts;
+      if (latestRoomState) {
+        latestRoomState.presence = Object.assign({}, latestRoomState.presence || {}, { [pid]: ts });
+      }
+      const ref = getRoomRef(roomCode);
+      await ref.update({ ['presence.' + pid]: ts });
+      return true;
+    } catch (err) {
+      return false;
+    }
+  }
+
   async function mutateRoom(roomCode, mutatorFn, options) {
     if (localMode && roomCode === 'LOCAL-BOT' && localRoomState) {
       const current = global.StoppaGame.clone(localRoomState);
@@ -625,6 +685,7 @@
         if (next === false || next === null) return null;
 
         const finalState = next || current;
+        finalState.presence = Object.assign({}, latestPresence, finalState.presence || {});
         finalState.version = Number(base.version || 0) + 1;
         finalState.updatedAtMs = Date.now();
         finalState.updatedBy = localId;
@@ -723,6 +784,8 @@
     subscribeRoom,
     unsubscribeRoom,
     refreshRoom,
+    sendPresenceHeartbeat,
+    getLatestPresence: () => Object.assign({}, latestPresence),
     mutateRoom
   };
 })(typeof window !== 'undefined' ? window : globalThis);
