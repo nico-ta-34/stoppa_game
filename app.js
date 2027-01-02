@@ -160,7 +160,9 @@
     clearBotTimer();
     state.botTimerKey = key;
 
-    const delay = room.match.phase === 'stoppata' ? 450 : 600;
+    const delay = room.match.phase === 'stoppata'
+      ? 1000 + Math.floor(Math.random() * 1001) // 1.0s – 2.0s
+      : 1500 + Math.floor(Math.random() * 1501); // 1.5s – 3.0s
     const isTemporaryBot = Game.isBotReplacedPlayer(turnPlayer);
     state.botTimer = setTimeout(async () => {
       state.botTimer = null;
@@ -577,16 +579,7 @@
       `;
     }
 
-    return `
-      <div class="mx-auto flex w-full max-w-[260px] flex-col items-center gap-1 pt-0.5">
-        <span data-turn-timer-pill class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-black tabular-nums ${snap.pillTone}">
-          <span data-turn-timer-text>${textLabel}</span>
-        </span>
-        <div class="h-2 w-full overflow-hidden rounded-full bg-black/50 border border-white/10">
-          <div data-turn-timer-bar class="h-full rounded-full transition-[width] duration-200 ease-linear ${snap.barColor}" style="width: ${snap.pct}%"></div>
-        </div>
-      </div>
-    `;
+    return '';
   }
 
   /* ---- Azioni Stanza ---- */
@@ -1745,7 +1738,6 @@
             ${turnPid === state.localPlayerId ? '★ È il tuo turno!' : 'Turno di ' + esc(turnName)}
           </p>
         ` : ''}
-        ${renderTurnTimerHTML('center')}
       </div>
     `;
   }
@@ -1811,7 +1803,6 @@
             ${turnPid === state.localPlayerId ? '★ Tocca a te calare!' : 'Sta giocando ' + esc(turnName)}
           </p>
         ` : ''}
-        ${renderTurnTimerHTML('center')}
       </div>
     `;
   }

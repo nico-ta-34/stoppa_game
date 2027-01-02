@@ -1,4 +1,4 @@
-const CACHE_NAME = 'stoppa-v13';
+const CACHE_NAME = 'stoppa-v14';
 
 const LOCAL_ASSETS = [
   './',
